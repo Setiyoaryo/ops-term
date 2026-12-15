@@ -119,19 +119,25 @@ pub fn row(
             ui.close();
         }
     });
-    let edit = ui.place(
-        Rect::from_min_size(
-            Pos2::new(rect.right() - 43.0, rect.top() + 12.0),
-            Vec2::new(39.0, 26.0),
-        ),
-        egui::Button::new(
-            egui::RichText::new("Edit")
-                .font(FontId::proportional(11.5))
-                .color(muted()),
+    let edit = if selected || response.hovered() {
+        Some(
+            ui.place(
+                Rect::from_min_size(
+                    Pos2::new(rect.right() - 43.0, rect.top() + 12.0),
+                    Vec2::new(39.0, 26.0),
+                ),
+                egui::Button::new(
+                    egui::RichText::new("Edit")
+                        .font(FontId::proportional(11.5))
+                        .color(muted()),
+                )
+                .frame(false),
+            ),
         )
-        .frame(false),
-    );
-    if edit.clicked() {
+    } else {
+        None
+    };
+    if edit.is_some_and(|edit| edit.clicked()) {
         action = Some(Action::Edit(index));
     }
     ui.painter().hline(

@@ -125,9 +125,10 @@ absolute path followed by:
 
 Replace `<user>` with your username on this machine (for example
 `/home/alice`). GNS3 replaces
-these placeholders when you open a node's console. Each launch opens a separate
-OpsTerm window with one named Telnet tab and no extra local shell; it does not
-reuse an existing window or add devices to the saved inventory. The GNS3 server
+these placeholders when you open a node's console. If OpsTerm is already running,
+the console is added as a new tab in that window; otherwise a new OpsTerm window
+starts with one named Telnet tab and no extra local shell. It never adds devices
+to the saved inventory. The GNS3 server
 address and console port must be reachable from this computer. This uses OpsTerm's
 built-in Telnet transport; no external `telnet` executable is required. VNC console
 settings are separate and continue using your VNC viewer. Without command arguments,

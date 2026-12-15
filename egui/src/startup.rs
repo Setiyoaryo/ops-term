@@ -22,7 +22,8 @@ Usage:
 Display diagnosis: OPSTERM_DISPLAY_BACKEND=auto|x11|wayland
 Third-party licenses/source: https://github.com/Setiyoaryo/ops-term/blob/main/packaging/linux/THIRD_PARTY_NOTICES.txt
 
-Telnet defaults to port 23. Each launch opens a separate window.
+Telnet defaults to port 23. A console opens as a tab in the running OpsTerm
+window when one is open; otherwise a new window starts.
 GNS3 Console application command for Telnet:
   /absolute/path/opsterm-egui --telnet \"{host}\" --port {port} --title \"{name}\"
 ";

@@ -49,6 +49,7 @@ mod repaint;
 mod responsiveness;
 mod session_io;
 mod session_startup;
+mod single_instance;
 mod startup;
 mod terminal_render;
 mod update;
@@ -1115,6 +1116,9 @@ struct App {
     applied_scroll_speed: f32,
     ui_watchdog: Option<responsiveness::Monitor>,
     show_settings: bool,
+    show_sessions: bool,
+    remote_consoles: Option<std::sync::mpsc::Receiver<single_instance::ConsoleRequest>>,
+    remote_wake: repaint::Wake,
     show_credentials: bool,
     vault: Option<opsterm_core::vault::Vault>,
     vault_prompt: bool,
@@ -1352,6 +1356,9 @@ impl App {
             applied_scroll_speed: 0.0,
             ui_watchdog: None,
             show_settings: false,
+            show_sessions: false,
+            remote_consoles: None,
+            remote_wake: repaint::Wake::default(),
             show_credentials: false,
             vault: None,
             vault_prompt: false,
@@ -2458,6 +2465,24 @@ impl App {
             },
             None,
         );
+    }
+
+    fn drain_remote_consoles(&mut self) {
+        let mut requests = Vec::new();
+        if let Some(rx) = &self.remote_consoles {
+            while let Ok(request) = rx.try_recv() {
+                requests.push(request);
+                if requests.len() >= 32 {
+                    break;
+                }
+            }
+        }
+        for request in requests {
+            if let Ok(startup::Launch::Telnet { spec, title }) = startup::parse(&request.to_args())
+            {
+                self.open_telnet_console(spec, title);
+            }
+        }
     }
 
     fn new_local(&mut self) {
@@ -4143,6 +4168,116 @@ impl App {
         };
     }
 
+    fn focus_tab(&mut self, index: usize) {
+        if let Some(session) = self.sessions.get(index) {
+            self.active = index;
+            self.terminal_focus = Some(session.id);
+        }
+    }
+
+    fn cycle_tab(&mut self, forward: bool) {
+        let count = self.sessions.len();
+        if count == 0 {
+            return;
+        }
+        let next = if forward {
+            (self.active + 1) % count
+        } else {
+            (self.active + count - 1) % count
+        };
+        self.focus_tab(next);
+    }
+
+    fn activate_tab_number(&mut self, number: usize) {
+        if number < self.sessions.len() {
+            self.focus_tab(number);
+        }
+    }
+
+    /// Open another session to the same target as `index` without touching it.
+    fn duplicate_session(&mut self, index: usize) {
+        let Some(session) = self.sessions.get(index) else {
+            return;
+        };
+        let origin = session.origin.clone();
+        let title = session.title.clone();
+        let saved_id = session.saved_id.clone();
+        let saved = saved_id
+            .as_deref()
+            .and_then(|id| self.devices.iter().find(|device| device.id == id).cloned());
+        if let Some(saved) = saved {
+            self.open_saved_new(&saved);
+            return;
+        }
+        self.queue_connection(
+            connections::Request {
+                title: format!("{title} (copy)"),
+                origin,
+                saved: None,
+                secret: None,
+                target: None,
+                dims: TerminalDimensions { cols: 80, rows: 24 },
+            },
+            None,
+        );
+    }
+
+    /// Close every other tab that can be closed without a prompt. Live sessions
+    /// are kept so a stray menu click can never tear down remote work.
+    fn close_other_tabs(&mut self, keep: usize) {
+        let Some(keep_id) = self.sessions.get(keep).map(|session| session.id) else {
+            return;
+        };
+        let mut kept_live = 0;
+        let mut index = self.sessions.len();
+        while index > 0 {
+            index -= 1;
+            if self.sessions[index].id == keep_id {
+                continue;
+            }
+            if self.sessions[index].close_is_risky() {
+                kept_live += 1;
+                continue;
+            }
+            self.close_tab(index);
+        }
+        if let Some(position) = self
+            .sessions
+            .iter()
+            .position(|session| session.id == keep_id)
+        {
+            self.active = position;
+        }
+        if kept_live > 0 {
+            self.flash = format!(
+                "Closed idle tabs; {kept_live} live session(s) kept — close those individually"
+            );
+        }
+    }
+
+    /// Close idle tabs to the right of `index`; live sessions stay open.
+    fn close_tabs_to_right(&mut self, index: usize) {
+        if index + 1 >= self.sessions.len() {
+            return;
+        }
+        let mut kept_live = 0;
+        let mut current = self.sessions.len();
+        while current > index + 1 {
+            current -= 1;
+            if self.sessions[current].close_is_risky() {
+                kept_live += 1;
+                continue;
+            }
+            self.close_tab(current);
+        }
+        if self.active >= self.sessions.len() {
+            self.active = self.sessions.len().saturating_sub(1);
+        }
+        if kept_live > 0 {
+            self.flash = format!("Closed idle tabs to the right; {kept_live} live session(s) kept");
+        }
+    }
+
     fn rename_tab(&mut self, id: u64, name: &str) -> bool {
         let name = name.trim();
         if name.is_empty() {
@@ -4418,7 +4553,7 @@ impl App {
                                 .small()
                                 .color(Color32::from_rgb(229, 192, 123)),
                         );
-                        if ui.small_button("Unlock vault…").clicked() {
+                        if ui.compact("Unlock vault…").clicked() {
                             self.vault_prompt = true;
                         }
                     });
@@ -5559,7 +5694,7 @@ fn apply_style(ctx: &egui::Context) {
     visuals.widgets.active.fg_stroke = Stroke::new(1.5, accent());
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border());
     visuals.window_corner_radius = CornerRadius::same(8);
-    let r = CornerRadius::same(4);
+    let r = CornerRadius::same(6);
     visuals.widgets.noninteractive.corner_radius = r;
     visuals.widgets.inactive.corner_radius = r;
     visuals.widgets.hovered.corner_radius = r;
@@ -5568,7 +5703,7 @@ fn apply_style(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
     ctx.all_styles_mut(|st| {
         st.spacing.item_spacing = Vec2::new(8.0, 5.0);
-        st.spacing.button_padding = Vec2::new(11.0, 6.0);
+        st.spacing.button_padding = Vec2::new(12.0, 7.0);
         st.spacing.interact_size.y = 30.0;
         st.text_styles
             .insert(egui::TextStyle::Small, FontId::proportional(13.0));
@@ -5588,6 +5723,23 @@ fn bar_frame() -> egui::Frame {
         .fill(panel())
         .inner_margin(Margin::symmetric(10, 4))
         .stroke(Stroke::new(1.0, border()))
+}
+
+/// Primary accent action button. Every call site goes through this helper so
+/// the main actions (Connect, Send) share one look.
+fn primary_button(label: &str) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(label).strong().color(bg())).fill(accent())
+}
+
+/// Dense toolbar button with the same height and radius as standard buttons.
+trait CompactButton {
+    fn compact(&mut self, label: impl Into<egui::WidgetText>) -> egui::Response;
+}
+
+impl CompactButton for egui::Ui {
+    fn compact(&mut self, label: impl Into<egui::WidgetText>) -> egui::Response {
+        self.add(egui::Button::new(label).min_size(egui::Vec2::new(0.0, 26.0)))
+    }
 }
 
 fn panel_frame() -> egui::Frame {
@@ -5617,6 +5769,10 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         self.context = Some(ctx.clone());
+        if self.remote_consoles.is_some() {
+            self.remote_wake.bind(&ctx);
+        }
+        self.drain_remote_consoles();
         self.close_confirmation.restore_previous_focus(&ctx);
         self.protect_window_close(&ctx);
         if self.close_confirmation.active() {
@@ -5703,6 +5859,37 @@ impl App {
             }
             if ctx.input_mut(|i| i.consume_key(primary_shift, egui::Key::W)) {
                 self.request_close_tab(self.active);
+            }
+            if ctx.input_mut(|i| i.consume_key(primary_shift, egui::Key::E)) {
+                self.show_sessions = true;
+            }
+            if ctx.input_mut(|i| {
+                let mut shifted = egui::Modifiers::COMMAND;
+                shifted.shift = true;
+                i.consume_key(shifted, egui::Key::Tab)
+            }) {
+                self.cycle_tab(false);
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Tab)) {
+                self.cycle_tab(true);
+            }
+            for (offset, key) in [
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::Num5,
+                egui::Key::Num6,
+                egui::Key::Num7,
+                egui::Key::Num8,
+                egui::Key::Num9,
+            ]
+            .iter()
+            .enumerate()
+            {
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, *key)) {
+                    self.activate_tab_number(offset);
+                }
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
                 self.show_settings = true;
@@ -5869,12 +6056,12 @@ impl App {
                         ui.separator();
                         ui.horizontal(|ui| {
                             ui.label("Font");
-                            if ui.small_button("−").clicked() {
+                            if ui.compact("−").clicked() {
                                 self.font_size = (self.font_size - 1.0).max(10.0);
                                 self.save_ui_settings();
                             }
                             ui.label(format!("{:.0}", self.font_size));
-                            if ui.small_button("+").clicked() {
+                            if ui.compact("+").clicked() {
                                 self.font_size = (self.font_size + 1.0).min(30.0);
                                 self.save_ui_settings();
                             }
@@ -5926,6 +6113,11 @@ impl App {
                         }
                         if ui.button("Export output…").clicked() {
                             self.export_output();
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Manage sessions…").clicked() {
+                            self.show_sessions = true;
                             ui.close();
                         }
                     });
@@ -5989,10 +6181,7 @@ impl App {
                             let connect = ui
                                 .add_enabled(
                                     !self.quick.trim().is_empty(),
-                                    egui::Button::new(
-                                        egui::RichText::new("Connect").strong().color(bg()),
-                                    )
-                                    .fill(accent()),
+                                    primary_button("Connect"),
                                 )
                                 .clicked();
                             let width = ui.available_width().clamp(100.0, 340.0);
@@ -6019,6 +6208,9 @@ impl App {
                 ui.horizontal_centered(|ui| {
                     let mut remove = None;
                     let mut reorder = None;
+                    let mut duplicate_tab = None;
+                    let mut close_others = None;
+                    let mut close_right = None;
                     let bar_width = ui.available_width();
                     let compact = bar_width < 560.0;
                     let reserve = if compact { 46.0 } else { 116.0 };
@@ -6035,16 +6227,21 @@ impl App {
                                     let selected = i == self.active;
                                     let id = self.sessions[i].id;
                                     let title = self.sessions[i].title.clone();
-                                    let symbol = if self.sessions[i].opening {
-                                        "…"
+                                    let glyph = self.sessions[i].origin.glyph();
+                                    let status = if self.sessions[i].opening {
+                                        "◌"
                                     } else if self.sessions[i].exited {
                                         "○"
                                     } else if self.sessions[i].log_path.is_some() {
                                         "●"
                                     } else {
-                                        "›"
+                                        ""
                                     };
-                                    let label = format!("{symbol} {title}");
+                                    let label = if status.is_empty() {
+                                        format!("{glyph}  {}", truncate_label(&title, 26))
+                                    } else {
+                                        format!("{status} {glyph}  {}", truncate_label(&title, 26))
+                                    };
                                     let color = if selected { text_c() } else { muted() };
                                     let font = egui::TextStyle::Button.resolve(ui.style());
                                     let text_width = ui.fonts_mut(|fonts| {
@@ -6082,12 +6279,14 @@ impl App {
                                                     selected,
                                                     egui::RichText::new(label).color(color),
                                                 )
+                                                .wrap_mode(egui::TextWrapMode::Extend)
                                                 .sense(egui::Sense::click_and_drag())
                                                 .corner_radius(3)
                                                 .min_size(Vec2::new(button_width, 28.0)),
                                             )
                                         })
-                                        .inner;
+                                        .inner
+                                        .on_hover_text(title.clone());
                                     if selected {
                                         ui.painter().hline(
                                             shifted.x_range(),
@@ -6103,13 +6302,29 @@ impl App {
                                     if response.double_clicked() {
                                         rename_request = Some(id);
                                     }
+                                    if response.middle_clicked() {
+                                        remove = Some(id);
+                                    }
                                     response.context_menu(|ui| {
                                         if ui.button("Rename tab…").clicked() {
                                             rename_request = Some(id);
                                             ui.close();
                                         }
+                                        if ui.button("Duplicate tab").clicked() {
+                                            duplicate_tab = Some(id);
+                                            ui.close();
+                                        }
+                                        ui.separator();
                                         if ui.button("Close tab").clicked() {
                                             remove = Some(id);
+                                            ui.close();
+                                        }
+                                        if ui.button("Close other tabs").clicked() {
+                                            close_others = Some(id);
+                                            ui.close();
+                                        }
+                                        if ui.button("Close tabs to the right").clicked() {
+                                            close_right = Some(id);
                                             ui.close();
                                         }
                                     });
@@ -6190,14 +6405,43 @@ impl App {
                             self.request_close_tab(i);
                         }
                     }
-                    let new_tab = if compact { "+" } else { "+ Terminal" };
-                    if ui
-                        .add(egui::Button::new(new_tab).min_size(Vec2::new(0.0, 28.0)))
-                        .on_hover_text(format!("New local shell ({}+Shift+T)", primary_key_label()))
-                        .clicked()
-                    {
-                        self.new_local();
+                    if let Some(id) = duplicate_tab {
+                        if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
+                            self.duplicate_session(i);
+                        }
                     }
+                    if let Some(id) = close_others {
+                        if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
+                            self.close_other_tabs(i);
+                        }
+                    }
+                    if let Some(id) = close_right {
+                        if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
+                            self.close_tabs_to_right(i);
+                        }
+                    }
+                    let new_tab = if compact { "+" } else { "+ New" };
+                    ui.menu_button(new_tab, |ui| {
+                        if ui.button("Local shell").clicked() {
+                            self.new_local();
+                            ui.close();
+                        }
+                        if ui.button("Connect…").clicked() {
+                            self.open_connect_palette();
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Duplicate current tab").clicked() {
+                            self.duplicate_session(self.active);
+                            ui.close();
+                        }
+                        if ui.button("Manage sessions…").clicked() {
+                            self.show_sessions = true;
+                            ui.close();
+                        }
+                    })
+                    .response
+                    .on_hover_text("New tab · Ctrl+T to connect");
                 });
             });
 
@@ -6244,7 +6488,7 @@ impl App {
                                 .desired_width(170.0),
                         );
                         if ui
-                            .small_button("Manage…")
+                            .compact("Manage…")
                             .on_hover_text("Add, edit, or delete commands")
                             .clicked()
                         {
@@ -6416,13 +6660,7 @@ impl App {
                                         }
                                 });
                             if ui
-                                .add_enabled(
-                                    can_send,
-                                    egui::Button::new(
-                                        egui::RichText::new("Send").strong().color(bg()),
-                                    )
-                                    .fill(accent()),
-                                )
+                                .add_enabled(can_send, primary_button("Send"))
                                 .on_hover_text("Enter sends; Shift+Enter adds a line")
                                 .clicked()
                             {
@@ -6443,7 +6681,7 @@ impl App {
                             {
                                 self.broadcast = !self.broadcast;
                             }
-                            if ui.small_button("Targets").clicked() {
+                            if ui.compact("Targets").clicked() {
                                 self.show_targets = true;
                             }
                             if self.broadcast {
@@ -6497,21 +6735,21 @@ impl App {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .small_button(if narrow { "+" } else { "+ New" })
+                            .compact(if narrow { "+" } else { "+ New" })
                             .on_hover_text("Add a saved device")
                             .clicked()
                         {
                             self.editor = Some(EditorState::new());
                         }
                         if ui
-                            .small_button(if narrow { "⊞" } else { "+ Folder" })
+                            .compact(if narrow { "⊞" } else { "+ Folder" })
                             .on_hover_text("Create a folder")
                             .clicked()
                         {
                             self.folder_editor = Some(FolderEditorState::new(None));
                         }
                         if ui
-                            .small_button("«")
+                            .compact("«")
                             .on_hover_text(format!(
                                 "Hide sidebar ({}+Shift+B)",
                                 primary_key_label()
@@ -6537,12 +6775,12 @@ impl App {
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Refresh").clicked() {
+                        if ui.compact("Refresh").clicked() {
                             self.refresh_folders();
                             self.refresh_devices();
                         }
                         if ui
-                            .small_button("T")
+                            .compact("T")
                             .on_hover_text(format!(
                                 "Search and connect ({}+T)",
                                 primary_key_label()
@@ -6749,13 +6987,13 @@ impl App {
                                             egui::RichText::new(&note).monospace().color(text_c()),
                                         );
                                         ui.horizontal(|ui| {
-                                            if ui.small_button("Copy").clicked() {
+                                            if ui.compact("Copy").clicked() {
                                                 copy = Some(note.clone());
                                             }
-                                            if ui.small_button("Send ⏎").clicked() {
+                                            if ui.compact("Send ⏎").clicked() {
                                                 send = Some(note.clone());
                                             }
-                                            if ui.small_button("Delete").clicked() {
+                                            if ui.compact("Delete").clicked() {
                                                 delete = Some(i);
                                             }
                                         });
@@ -7191,6 +7429,136 @@ impl App {
             }
         }
 
+        // Sessions window: a compact tab/session manager.
+        if self.show_sessions {
+            let mut open = true;
+            let mut focus = None;
+            let mut reconnect = None;
+            let mut duplicate = None;
+            let mut close = None;
+            egui::Window::new("Sessions")
+                .open(&mut open)
+                .resizable(true)
+                .default_width(580.0)
+                .show(&ctx, |ui| {
+                    if self.sessions.is_empty() {
+                        ui.label(egui::RichText::new("No open sessions").color(muted()));
+                    }
+                    egui::ScrollArea::vertical()
+                        .max_height(380.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (index, session) in self.sessions.iter().enumerate() {
+                                let selected = index == self.active;
+                                let (status, status_color) = if session.opening {
+                                    ("Connecting", accent())
+                                } else if session.exited {
+                                    ("Disconnected", muted())
+                                } else {
+                                    ("Connected", ok())
+                                };
+                                let secs = session.connected_at.elapsed().as_secs();
+                                let uptime = format!(
+                                    "{:02}:{:02}:{:02}",
+                                    secs / 3600,
+                                    (secs / 60) % 60,
+                                    secs % 60
+                                );
+                                egui::Frame::NONE
+                                    .fill(if selected { card() } else { panel() })
+                                    .stroke(Stroke::new(1.0, border()))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(session.origin.glyph())
+                                                    .monospace()
+                                                    .color(muted()),
+                                            );
+                                            if ui
+                                                .selectable_label(
+                                                    selected,
+                                                    egui::RichText::new(&session.title).strong(),
+                                                )
+                                                .clicked()
+                                            {
+                                                focus = Some(index);
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(status)
+                                                    .small()
+                                                    .color(status_color),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui.compact("Close").clicked() {
+                                                        close = Some(index);
+                                                    }
+                                                    if ui
+                                                        .add_enabled(
+                                                            !session.opening,
+                                                            egui::Button::new("Reconnect"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        reconnect = Some(index);
+                                                    }
+                                                    if ui.compact("Duplicate").clicked() {
+                                                        duplicate = Some(index);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(session.origin.protocol())
+                                                    .small()
+                                                    .color(muted()),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(session.origin.target())
+                                                    .small()
+                                                    .color(muted()),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{}×{}  {uptime}",
+                                                            session.cols, session.rows
+                                                        ))
+                                                        .small()
+                                                        .color(muted()),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    });
+                                ui.add_space(5.0);
+                            }
+                        });
+                });
+            if let Some(index) = focus {
+                self.focus_tab(index);
+            }
+            if let Some(index) = reconnect {
+                self.reconnect_at(index);
+            }
+            if let Some(index) = duplicate {
+                self.duplicate_session(index);
+            }
+            if let Some(index) = close {
+                self.request_close_tab(index);
+            }
+            if !open {
+                self.show_sessions = false;
+            }
+        }
+
         // Tunnels window.
         if self.show_tunnels {
             let mut open = true;
@@ -7252,7 +7620,7 @@ impl App {
                                 v.dest.clone().unwrap_or_default(),
                                 v.ssh_host
                             ));
-                            if ui.small_button("Stop").clicked() {
+                            if ui.compact("Stop").clicked() {
                                 let _ = self.tunnels.stop(&v.id);
                             }
                         });
@@ -7343,10 +7711,10 @@ impl App {
                                             self.sftp_path = normalize_path(&e.path);
                                             self.sftp_browse();
                                         }
-                                        if !e.is_dir && ui.small_button("Download").clicked() {
+                                        if !e.is_dir && ui.compact("Download").clicked() {
                                             download = Some(e.path.clone());
                                         }
-                                        if ui.small_button("Delete").clicked() {
+                                        if ui.compact("Delete").clicked() {
                                             delete = Some((e.path.clone(), e.is_dir));
                                         }
                                     });
@@ -7452,13 +7820,7 @@ impl App {
                         if ui.button("Save").clicked() {
                             save = true;
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(egui::RichText::new("Run").strong().color(bg()))
-                                    .fill(accent()),
-                            )
-                            .clicked()
-                        {
+                        if ui.add(primary_button("Run")).clicked() {
                             run = true;
                         }
                         if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
@@ -7657,12 +8019,12 @@ impl App {
                 .resizable(false)
                 .show(&ctx, |ui| {
                     ui.horizontal(|ui| {
-                        if ui.small_button("All").clicked() {
+                        if ui.compact("All").clicked() {
                             for s in &mut self.sessions {
                                 s.broadcast_selected = true;
                             }
                         }
-                        if ui.small_button("None").clicked() {
+                        if ui.compact("None").clicked() {
                             for s in &mut self.sessions {
                                 s.broadcast_selected = false;
                             }
@@ -7699,6 +8061,12 @@ impl App {
                         ("Ctrl + F", "Find in the active terminal"),
                         ("Ctrl + T", "Search and connect"),
                         ("Ctrl + Shift + T", "New local shell"),
+                        ("Ctrl + Tab", "Next tab"),
+                        ("Ctrl + Shift + Tab", "Previous tab"),
+                        ("Ctrl + 1…9", "Jump to a tab"),
+                        ("Ctrl + Shift + W", "Close the active tab"),
+                        ("Ctrl + Shift + E", "Manage sessions"),
+                        ("Middle-click tab", "Close that tab"),
                         ("Ctrl + Shift + B", "Show/hide the devices sidebar"),
                         ("Ctrl + C", "Copy selection (or ETX if none)"),
                         ("Ctrl + A", "Select all"),
@@ -7779,10 +8147,10 @@ impl App {
                     for w in &list {
                         ui.horizontal(|ui| {
                             ui.label(&w.name);
-                            if ui.small_button("Restore").clicked() {
+                            if ui.compact("Restore").clicked() {
                                 restore = Some(w.layout.clone());
                             }
-                            if ui.small_button("Delete").clicked() {
+                            if ui.compact("Delete").clicked() {
                                 delete = Some(w.id.clone());
                             }
                         });
@@ -7837,7 +8205,7 @@ impl App {
                             if ui.color_edit_button_srgba(&mut c).changed() {
                                 *col = [c.r(), c.g(), c.b()];
                             }
-                            if ui.small_button("✕").clicked() {
+                            if ui.compact("✕").clicked() {
                                 remove = Some(idx);
                             }
                         });
@@ -8341,12 +8709,40 @@ fn main() -> eframe::Result<()> {
             eprintln!("OpsTerm: {error}");
             std::process::exit(2);
         });
+    // A GNS3 console launch reuses the running window when one is listening,
+    // so connecting to a node adds a tab instead of opening another window.
+    let console_request = match &launch {
+        startup::Launch::Telnet { spec, title } => Some(single_instance::ConsoleRequest {
+            host: spec.host.clone(),
+            port: spec.port,
+            title: title.clone(),
+        }),
+        _ => None,
+    };
+    if let Some(request) = &console_request {
+        if single_instance::forward(request) {
+            return Ok(());
+        }
+    }
     let window_title = match &launch {
         startup::Launch::Telnet { title, .. } => format!("{title} — OpsTerm"),
         _ => "OpsTerm".into(),
     };
     let db = Database::open(&data_dir().join("opsterm.db")).expect("open database");
     let mut app = App::new(db);
+    let remote_wake = repaint::Wake::default();
+    let remote_rx = single_instance::listen(remote_wake.clone());
+    if remote_rx.is_none() {
+        // Another instance won the socket during startup; hand this console to
+        // it instead of opening an unnecessary window.
+        if let Some(request) = &console_request {
+            if single_instance::forward(request) {
+                return Ok(());
+            }
+        }
+    }
+    app.remote_consoles = remote_rx;
+    app.remote_wake = remote_wake;
     match launch {
         startup::Launch::Telnet { spec, title } => app.open_telnet_console(spec, title),
         _ => app.new_local(),
@@ -8371,7 +8767,7 @@ fn main() -> eframe::Result<()> {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = backend;
-    eframe::run_native(
+    let result = eframe::run_native(
         "OpsTerm",
         options,
         Box::new(|cc| {
@@ -8379,7 +8775,9 @@ fn main() -> eframe::Result<()> {
             app.install_selected_fonts(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
-    )
+    );
+    single_instance::clear();
+    result
 }
 
 /// Window/renderer options.
@@ -9019,6 +9417,73 @@ mod tests {
         assert_eq!(app.sessions[app.active].id, active_id);
         app.move_tab(2, 0);
         assert_eq!(app.sessions[app.active].id, active_id);
+    }
+
+    #[test]
+    fn cycle_tab_wraps_in_both_directions() {
+        let mut app = test_app();
+        for _ in 0..3 {
+            app.sessions.push(test_session(std::io::empty()).0);
+        }
+        let ids: Vec<u64> = app.sessions.iter().map(|s| s.id).collect();
+        app.active = 0;
+        app.cycle_tab(true);
+        assert_eq!(app.sessions[app.active].id, ids[1]);
+        app.cycle_tab(true);
+        assert_eq!(app.sessions[app.active].id, ids[2]);
+        app.cycle_tab(true);
+        assert_eq!(app.sessions[app.active].id, ids[0]);
+        app.cycle_tab(false);
+        assert_eq!(app.sessions[app.active].id, ids[2]);
+        assert_eq!(app.terminal_focus, Some(ids[2]));
+    }
+
+    #[test]
+    fn tab_number_shortcuts_ignore_missing_tabs() {
+        let mut app = test_app();
+        for _ in 0..2 {
+            app.sessions.push(test_session(std::io::empty()).0);
+        }
+        app.active = 0;
+        app.activate_tab_number(1);
+        assert_eq!(app.active, 1);
+        app.activate_tab_number(8);
+        assert_eq!(app.active, 1);
+    }
+
+    #[test]
+    fn close_other_tabs_keeps_the_chosen_tab_by_identity() {
+        let mut app = test_app();
+        for _ in 0..3 {
+            app.sessions.push(idle_test_session());
+        }
+        app.active = 0;
+        let keep = app.sessions[1].id;
+        app.close_other_tabs(1);
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.sessions[0].id, keep);
+        assert_eq!(app.sessions[app.active].id, keep);
+        assert!(!app.close_confirmation.active());
+    }
+
+    #[test]
+    fn close_tabs_to_right_keeps_live_sessions() {
+        let mut app = test_app();
+        app.sessions.push(idle_test_session());
+        let mut live = test_session(std::io::empty()).0;
+        live.origin = Origin::Telnet(TelnetSpec {
+            host: "127.0.0.1".into(),
+            port: 23,
+            username: None,
+            term: None,
+            password: None,
+        });
+        app.sessions.push(live);
+        app.sessions.push(idle_test_session());
+        app.close_tabs_to_right(0);
+        assert_eq!(app.sessions.len(), 2);
+        assert!(matches!(app.sessions[1].origin, Origin::Telnet(_)));
+        assert!(app.flash.contains("live session"));
     }
 
     fn hold_connection_workers(app: &mut App) -> Vec<Sender<()>> {

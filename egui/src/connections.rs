@@ -36,6 +36,54 @@ pub enum Origin {
     Serial(SerialSpec),
 }
 
+impl Origin {
+    /// Short glyph shown in the tab bar so the connection type is obvious.
+    pub fn glyph(&self) -> &'static str {
+        match self {
+            Origin::Local => ">_",
+            Origin::Ssh(_) => "ssh",
+            Origin::Telnet(_) => "tel",
+            Origin::Serial(_) => "com",
+        }
+    }
+
+    /// Human-readable protocol name for the session list.
+    pub fn protocol(&self) -> &'static str {
+        match self {
+            Origin::Local => "Local",
+            Origin::Ssh(_) => "SSH",
+            Origin::Telnet(_) => "Telnet",
+            Origin::Serial(_) => "Serial",
+        }
+    }
+
+    /// Where the session connects to, without any secrets.
+    pub fn target(&self) -> String {
+        match self {
+            Origin::Local => "this computer".into(),
+            Origin::Ssh(spec) => {
+                let user = spec
+                    .username
+                    .as_deref()
+                    .filter(|user| !user.is_empty())
+                    .map(|user| format!("{user}@"))
+                    .unwrap_or_default();
+                format!("{user}{}:{}", spec.host, spec.port)
+            }
+            Origin::Telnet(spec) => {
+                let user = spec
+                    .username
+                    .as_deref()
+                    .filter(|user| !user.is_empty())
+                    .map(|user| format!("{user}@"))
+                    .unwrap_or_default();
+                format!("{user}{}:{}", spec.host, spec.port)
+            }
+            Origin::Serial(spec) => format!("{} @ {} baud", spec.device, spec.baud),
+        }
+    }
+}
+
 pub struct Request {
     pub title: String,
     pub origin: Origin,
