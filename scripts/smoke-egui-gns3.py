@@ -76,24 +76,30 @@ def main():
                 console.sendall(b'\r\nGNS3 ROUNDTRIP OK\r\nRouter# ')
                 time.sleep(.4)
                 subprocess.run(['import', '-window', window, str(output / 'console.png')], check=True)
-                # A second simultaneous GNS3 launch must create its own window.
                 # A bound, non-listening port deterministically refuses TCP.
+                # The second GNS3 launch must hand its console to the running
+                # window and add a tab there instead of opening another window.
                 with socket.socket() as refused:
                     refused.bind(('127.0.0.1', 0))
-                    offline = subprocess.Popen([binary, '--telnet', '127.0.0.1', '--port',
+                    forwarded = subprocess.run([binary, '--telnet', '127.0.0.1', '--port',
                         str(refused.getsockname()[1]), '--title', 'GNS3 Offline'],
-                        env=env, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    try:
-                        def find_offline():
-                            result = subprocess.run(['xdotool', 'search', '--onlyvisible', '--name', 'GNS3 Offline'], capture_output=True, text=True)
-                            return result.stdout.splitlines()[0] if result.returncode == 0 else None
-                        offline_window = wait_for(find_offline, 'Second GNS3 window did not appear')
-                        time.sleep(.7)
-                        assert offline.poll() is None and process.poll() is None
-                        subprocess.run(['import', '-window', offline_window,
-                                        str(output / 'connection-refused.png')], check=True)
-                    finally:
-                        stop(offline)
+                        env=env, timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    assert forwarded.returncode == 0, 'Forwarded GNS3 launch did not exit cleanly'
+                time.sleep(.7)
+                assert process.poll() is None
+                windows = subprocess.run(['xdotool', 'search', '--onlyvisible', '--name', 'OpsTerm'],
+                                         capture_output=True, text=True).stdout.split()
+                assert windows == [window], f'Expected one reused window, got {windows}'
+                assert subprocess.run(['xdotool', 'search', '--onlyvisible', '--name', 'GNS3 Offline'],
+                                      capture_output=True, text=True).returncode != 0, 'Forwarded console opened another window'
+                subprocess.run(['import', '-window', window, str(output / 'forwarded-tab.png')], check=True)
+                # The forwarded offline tab is active and disconnected, so closing
+                # it is immediate; the connected tab becomes active again.
+                subprocess.run(['xdotool', 'windowfocus', '--sync', window], check=True)
+                subprocess.run(['xdotool', 'key', 'ctrl+shift+w'], check=True)
+                time.sleep(.25)
+                subprocess.run(['import', '-window', window, str(output / 'forwarded-tab-closed.png')], check=True)
+                assert process.poll() is None, 'Closing a disconnected tab unexpectedly quit the app'
                 subprocess.run(['xdotool', 'windowfocus', '--sync', window], check=True)
                 subprocess.run(['xdotool', 'key', 'ctrl+shift+w'], check=True)
                 time.sleep(.25)
@@ -106,7 +112,7 @@ def main():
             time.sleep(.25)
             subprocess.run(['import', '-window', window, str(output / 'disconnected-tab-closed.png')], check=True)
             assert process.poll() is None, 'Closing a disconnected tab unexpectedly quit the app'
-            print('PASS: GNS3 arguments, named window, real Telnet output/input, simultaneous windows, active close cancellation and immediate disconnected close (inspect screenshots)')
+            print('PASS: GNS3 arguments, named window, real Telnet output/input, forwarded console in the same window, active close cancellation and immediate disconnected close (inspect screenshots)')
         finally:
             stop(process)
 
