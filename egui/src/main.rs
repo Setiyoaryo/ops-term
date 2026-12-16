@@ -6,7 +6,7 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
@@ -25,9 +25,9 @@ use serde::{Deserialize, Serialize};
 
 use opsterm_core::backup;
 use opsterm_core::domain::{
-    Command, CommandInput, Folder, FolderInput, Runbook, RunbookInput, SavedSession,
-    SavedSessionInput, SerialSpec, SshSpec, TelnetSpec, TerminalDimensions, Workspace,
-    WorkspaceInput,
+    Command, CommandInput, Folder, FolderInput, LogEntry, RecentConnection, Runbook, RunbookInput,
+    SavedSession, SavedSessionInput, SerialSpec, SshSpec, TelnetSpec, TerminalDimensions,
+    Workspace, WorkspaceInput,
 };
 use opsterm_core::providers::ConnectionProvider;
 use opsterm_core::sftp::SftpEntry;
@@ -39,10 +39,12 @@ mod appearance;
 mod background;
 mod close_confirmation;
 mod command_input;
+mod command_palette;
 mod connections;
 mod device_list;
 mod display_backend;
 mod distribution;
+mod net_tools;
 mod quick_connect;
 mod remote_files;
 mod repaint;
@@ -52,71 +54,18 @@ mod session_startup;
 mod single_instance;
 mod startup;
 mod terminal_render;
+mod ui_kit;
 mod update;
 use connections::Origin;
+use ui_kit::{
+    accent, apply_style, bar_frame, bg, border, border_strong, card, card_frame, composer_frame,
+    danger, danger_button, danger_ghost_button, density, dialog_footer, empty_state, form_grid,
+    human_bytes, info, keycap, metrics, modal_frame, muted, ok, panel, panel_frame, pill,
+    primary_button, protocol_badge, risk_badge, section_header, segmented_tabs, set_density,
+    set_theme, status_dot, status_pill, surface_hover, text_c, theme, theme_for, theme_index,
+    theme_name, tint, warn, CompactButton, UiDensity, THEME_NAMES,
+};
 
-// ---- theme (selectable palettes) -----------------------------------------
-#[derive(Clone, Copy)]
-struct Theme {
-    bg: Color32,
-    panel: Color32,
-    card: Color32,
-    border: Color32,
-    text: Color32,
-    muted: Color32,
-    accent: Color32,
-    ok: Color32,
-}
-impl Theme {
-    fn opencode() -> Self {
-        Theme {
-            bg: Color32::from_rgb(0x0A, 0x0A, 0x0A),
-            panel: Color32::from_rgb(0x14, 0x14, 0x14),
-            card: Color32::from_rgb(0x1E, 0x1E, 0x1E),
-            border: Color32::from_rgb(0x3C, 0x3C, 0x3C),
-            text: Color32::from_rgb(0xFA, 0xFA, 0xFA),
-            muted: Color32::from_rgb(0x80, 0x80, 0x80),
-            accent: Color32::from_rgb(0xFA, 0xB2, 0x83),
-            ok: Color32::from_rgb(0x7F, 0xD8, 0x8F),
-        }
-    }
-    fn terax() -> Self {
-        Theme {
-            bg: Color32::from_rgb(0x0D, 0x11, 0x17),
-            panel: Color32::from_rgb(0x14, 0x1A, 0x24),
-            card: Color32::from_rgb(0x1A, 0x22, 0x30),
-            border: Color32::from_rgb(0x26, 0x2E, 0x3B),
-            text: Color32::from_rgb(0xE6, 0xED, 0xF3),
-            muted: Color32::from_rgb(0x89, 0x96, 0xAA),
-            accent: Color32::from_rgb(0x75, 0xA7, 0xFF),
-            ok: Color32::from_rgb(0x3F, 0xD1, 0x8B),
-        }
-    }
-    fn tokyo() -> Self {
-        Theme {
-            bg: Color32::from_rgb(0x1A, 0x1B, 0x26),
-            panel: Color32::from_rgb(0x16, 0x16, 0x1E),
-            card: Color32::from_rgb(0x1F, 0x23, 0x35),
-            border: Color32::from_rgb(0x29, 0x2E, 0x42),
-            text: Color32::from_rgb(0xC0, 0xCA, 0xF5),
-            muted: Color32::from_rgb(0x56, 0x5F, 0x89),
-            accent: Color32::from_rgb(0x7A, 0xA2, 0xF7),
-            ok: Color32::from_rgb(0x9E, 0xCE, 0x6A),
-        }
-    }
-    fn catppuccin() -> Self {
-        Theme {
-            bg: Color32::from_rgb(0x1E, 0x1E, 0x2E),
-            panel: Color32::from_rgb(0x18, 0x18, 0x25),
-            card: Color32::from_rgb(0x31, 0x32, 0x44),
-            border: Color32::from_rgb(0x45, 0x47, 0x5A),
-            text: Color32::from_rgb(0xCD, 0xD6, 0xF4),
-            muted: Color32::from_rgb(0x7F, 0x84, 0x9C),
-            accent: Color32::from_rgb(0x89, 0xB4, 0xFA),
-            ok: Color32::from_rgb(0xA6, 0xE3, 0xA1),
-        }
-    }
-}
 fn ttl_label(secs: u64) -> &'static str {
     match secs {
         3_600 => "1 hour",
@@ -128,73 +77,23 @@ fn ttl_label(secs: u64) -> &'static str {
     }
 }
 
-const DEFAULT_TERM_FONT: f32 = 17.0;
+const DEFAULT_TERM_FONT: f32 = 15.0;
 const DEFAULT_SCROLL_SPEED: f32 = 72.0;
 const DEFAULT_TERMINAL_SCROLL_SPEED: f32 = 96.0;
 
 fn default_terminal_scroll_speed() -> f32 {
     DEFAULT_TERMINAL_SCROLL_SPEED
 }
+fn default_ssh_engine() -> String {
+    "openssh".into()
+}
+fn default_keepalive_secs() -> u16 {
+    60
+}
+fn default_connect_timeout_secs() -> u16 {
+    20
+}
 const DEFAULT_VAULT_TTL_SECS: u64 = 7 * 24 * 60 * 60;
-static THEME: std::sync::OnceLock<Mutex<Theme>> = std::sync::OnceLock::new();
-fn theme() -> Theme {
-    *THEME
-        .get_or_init(|| Mutex::new(Theme::opencode()))
-        .lock()
-        .unwrap()
-}
-fn set_theme(t: Theme) {
-    *THEME
-        .get_or_init(|| Mutex::new(Theme::opencode()))
-        .lock()
-        .unwrap() = t;
-}
-
-const THEME_NAMES: [&str; 4] = ["Opencode", "Terax", "Tokyo", "Catppuccin"];
-
-fn theme_for(idx: usize) -> Theme {
-    match idx {
-        1 => Theme::terax(),
-        2 => Theme::tokyo(),
-        3 => Theme::catppuccin(),
-        _ => Theme::opencode(),
-    }
-}
-
-fn theme_index(name: &str) -> usize {
-    THEME_NAMES
-        .iter()
-        .position(|candidate| candidate.eq_ignore_ascii_case(name.trim()))
-        .unwrap_or(0)
-}
-
-fn theme_name(idx: usize) -> &'static str {
-    THEME_NAMES[idx.min(THEME_NAMES.len() - 1)]
-}
-fn bg() -> Color32 {
-    theme().bg
-}
-fn panel() -> Color32 {
-    theme().panel
-}
-fn card() -> Color32 {
-    theme().card
-}
-fn border() -> Color32 {
-    theme().border
-}
-fn text_c() -> Color32 {
-    theme().text
-}
-fn muted() -> Color32 {
-    theme().muted
-}
-fn accent() -> Color32 {
-    theme().accent
-}
-fn ok() -> Color32 {
-    theme().ok
-}
 
 /// Terminal feedback that must be routed back to the PTY (device attributes,
 /// cursor reports, color queries, window-size queries) or to the host UI
@@ -243,9 +142,123 @@ enum SelMode {
     Line,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum TabColor {
+    Red,
+    Amber,
+    Green,
+    Blue,
+    Purple,
+    #[default]
+    #[serde(other)]
+    None,
+}
+
+impl TabColor {
+    const ALL: [(Self, &'static str); 6] = [
+        (Self::None, "Default"),
+        (Self::Red, "Red (Prod)"),
+        (Self::Amber, "Amber (Staging)"),
+        (Self::Green, "Green (Lab)"),
+        (Self::Blue, "Blue (Core)"),
+        (Self::Purple, "Purple (Edge)"),
+    ];
+
+    fn color(self) -> Option<Color32> {
+        match self {
+            Self::None => None,
+            Self::Red => Some(danger()),
+            Self::Amber => Some(warn()),
+            Self::Green => Some(ok()),
+            Self::Blue => Some(info()),
+            Self::Purple => Some(Color32::from_rgb(0xB4, 0x8E, 0xAD)),
+        }
+    }
+
+    fn from_tags(tags: &[String]) -> Self {
+        for tag in tags {
+            let t = tag.trim().to_ascii_lowercase();
+            if matches!(t.as_str(), "prod" | "production" | "critical" | "p0" | "p1") {
+                return Self::Red;
+            }
+            if matches!(t.as_str(), "staging" | "stage" | "uat" | "warn") {
+                return Self::Amber;
+            }
+            if matches!(t.as_str(), "lab" | "dev" | "test" | "sandbox" | "gns3") {
+                return Self::Green;
+            }
+            if matches!(t.as_str(), "core" | "bgp" | "backbone" | "pe") {
+                return Self::Blue;
+            }
+            if matches!(t.as_str(), "edge" | "access" | "agg" | "metro") {
+                return Self::Purple;
+            }
+        }
+        Self::None
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PasteConfirmState {
+    target_session_idx: usize,
+    text: String,
+    line_count: usize,
+}
+
+fn is_multiline_paste(text: &str) -> bool {
+    let non_empty_lines = text
+        .split(['\n', '\r'])
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    non_empty_lines > 1
+}
+
+/// Extract a clean IPv4/IPv6/CIDR or hostname token from a selected/clicked snippet
+/// so right-clicking terminal output can jump straight to Ping / Trace / TCP Probe / Subnet Calc.
+fn extract_network_target(raw: &str) -> Option<(String, Option<u32>, bool)> {
+    let token = raw.split_whitespace().next()?.trim_matches(|c: char| {
+        matches!(
+            c,
+            ',' | ';' | ')' | '(' | '[' | ']' | '<' | '>' | '\'' | '"' | ':'
+        )
+    });
+    if token.is_empty() || token.len() > 253 {
+        return None;
+    }
+    if let Some((ip_part, prefix_part)) = token.split_once('/') {
+        if let Ok(p) = prefix_part.parse::<u32>() {
+            if ip_part.parse::<std::net::Ipv4Addr>().is_ok() && p <= 32 {
+                return Some((ip_part.to_string(), Some(p), false));
+            }
+            if ip_part.parse::<std::net::Ipv6Addr>().is_ok() && p <= 128 {
+                return Some((ip_part.to_string(), Some(p), true));
+            }
+        }
+    }
+    if token.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Some((token.to_string(), None, false));
+    }
+    if token.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some((token.to_string(), None, true));
+    }
+    if token.contains('.')
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        && !token.starts_with('-')
+        && !token.ends_with('-')
+    {
+        return Some((token.to_string(), None, false));
+    }
+    None
+}
+
 struct Session {
     id: u64,
     title: String,
+    tab_color: TabColor,
+    unread_activity: bool,
     provider: Arc<dyn ConnectionProvider>,
     rx: Receiver<Vec<u8>>,
     processor: Processor,
@@ -255,6 +268,7 @@ struct Session {
     exited: bool,
     log: Arc<Mutex<Option<std::fs::File>>>,
     log_path: Option<String>,
+    log_id: Option<String>,
     bell: Arc<AtomicBool>,
     saved_id: Option<String>,
     origin: Origin,
@@ -343,6 +357,8 @@ impl Session {
         Session {
             id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             title,
+            tab_color: TabColor::None,
+            unread_activity: false,
             provider,
             rx,
             processor: Processor::new(),
@@ -352,6 +368,7 @@ impl Session {
             exited: false,
             log,
             log_path: None,
+            log_id: None,
             bell,
             saved_id,
             origin,
@@ -498,6 +515,40 @@ impl Session {
         }
     }
 
+    /// Return all grid line indices (from oldest history to bottom of screen)
+    /// containing at least one match for `query`.
+    fn search_match_lines(&self, query: &str, case_sensitive: bool, use_regex: bool) -> Vec<i32> {
+        if query.is_empty() || self.cols == 0 {
+            return Vec::new();
+        }
+        let history = self.term.history_size() as i32;
+        let mut lines = Vec::new();
+        for line in (-history)..(self.rows as i32) {
+            let text = self.term.bounds_to_string(
+                Point::new(Line(line), Column(0)),
+                Point::new(Line(line), Column(self.cols.saturating_sub(1))),
+            );
+            if !terminal_render::find_line_spans(&text, query, case_sensitive, use_regex).is_empty()
+            {
+                lines.push(line);
+            }
+        }
+        lines
+    }
+
+    /// Scroll the terminal display so `line` is visible near the vertical center.
+    fn scroll_to_line(&mut self, line: i32) {
+        let target_row = (self.rows as i32) / 3;
+        let desired_offset = (target_row - line).clamp(0, self.term.history_size() as i32);
+        let current_offset = self.term.renderable_content().display_offset as i32;
+        let delta = desired_offset - current_offset;
+        if delta != 0 {
+            self.term
+                .scroll_display(alacritty_terminal::grid::Scroll::Delta(delta));
+        }
+        self.scroll_pixels = 0.0;
+    }
+
     fn term_text(&self) -> String {
         let content = self.term.renderable_content();
         let mut out = String::new();
@@ -513,6 +564,23 @@ impl Session {
             out.push(indexed.cell.c);
         }
         out
+    }
+
+    /// Extract the full scrollback + visible screen as plain text for copy/export.
+    fn full_scrollback_text(&self) -> String {
+        let history = self.term.history_size() as i32;
+        let mut lines = Vec::with_capacity((history + self.rows as i32).max(0) as usize);
+        for line in (-history)..(self.rows as i32) {
+            let row = self.term.bounds_to_string(
+                Point::new(Line(line), Column(0)),
+                Point::new(Line(line), Column(self.cols.saturating_sub(1))),
+            );
+            lines.push(row.trim_end_matches(' ').to_string());
+        }
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n")
     }
 
     fn provider(&self) -> Arc<dyn ConnectionProvider> {
@@ -634,6 +702,11 @@ struct EditorState {
     credential: String,
     password: String,
     reveal_password: bool,
+    identity_file: String,
+    proxy_jump: String,
+    tags: String,
+    notes: String,
+    is_favorite: bool,
     pager: String,
     backspace: String,
     login_script: String,
@@ -653,6 +726,11 @@ impl EditorState {
             credential: String::new(),
             password: String::new(),
             reveal_password: false,
+            identity_file: String::new(),
+            proxy_jump: String::new(),
+            tags: String::new(),
+            notes: String::new(),
+            is_favorite: false,
             pager: "none".into(),
             backspace: "del".into(),
             login_script: String::new(),
@@ -676,6 +754,11 @@ impl EditorState {
             credential: sv.credential_ref.clone().unwrap_or_default(),
             password: String::new(),
             reveal_password: false,
+            identity_file: sv.identity_file.clone().unwrap_or_default(),
+            proxy_jump: sv.proxy_jump.clone().unwrap_or_default(),
+            tags: sv.tags.join(", "),
+            notes: sv.notes.clone().unwrap_or_default(),
+            is_favorite: sv.is_favorite,
             pager: ov
                 .get("pager")
                 .and_then(|v| v.as_str())
@@ -822,6 +905,7 @@ fn normalize_path(p: &str) -> String {
     out
 }
 
+#[cfg(test)]
 fn subnet_calc(ip: &str, prefix: u32) -> Option<String> {
     let addr: std::net::Ipv4Addr = ip.trim().parse().ok()?;
     if prefix > 32 {
@@ -907,19 +991,112 @@ fn parse_expect(script: &str) -> Vec<Step> {
     steps
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SidebarTab {
+    #[default]
+    All,
+    Favorites,
+    Recent,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ProtocolFilter {
+    #[default]
+    All,
+    Ssh,
+    Telnet,
+    Serial,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SettingsTab {
+    #[default]
+    Appearance,
+    Terminal,
+    Network,
+    Vault,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SplitDirection {
+    #[default]
+    Vertical,
+    Horizontal,
+}
+
+#[derive(Clone, Debug)]
+struct TemplatePromptState {
+    command_name: String,
+    template: String,
+    execute_mode: String,
+    risk_level: String,
+    variables: Vec<String>,
+    values: BTreeMap<String, String>,
+    focus_first: bool,
+}
+
+#[derive(Clone, Debug)]
+struct RiskConfirmState {
+    command_name: String,
+    rendered: String,
+    execute_mode: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RestoreBackupState {
+    open: bool,
+    path: String,
+    password: String,
+    import_secrets: bool,
+    msg: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct LogsViewerState {
+    open: bool,
+    entries: Vec<LogEntry>,
+    filter: String,
+    selected_path: Option<String>,
+    content: String,
+    content_search: String,
+    msg: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct SftpRenameState {
+    from: String,
+    new_name: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct UiSettings {
     terminal_appearance: appearance::Appearance,
     theme: String,
+    density: UiDensity,
     font_size: f32,
     auto_reconnect: bool,
     copy_on_select: bool,
+    #[serde(default)]
+    auto_log_remote: bool,
+    #[serde(default = "default_true")]
+    confirm_multiline_paste: bool,
     scroll_speed: f32,
     #[serde(default = "default_terminal_scroll_speed")]
     terminal_scroll_speed: f32,
     vault_ttl_secs: u64,
     sidebar_visible: bool,
+    #[serde(default = "default_ssh_engine")]
+    ssh_engine: String,
+    #[serde(default = "default_keepalive_secs")]
+    ssh_keepalive_secs: u16,
+    #[serde(default = "default_connect_timeout_secs")]
+    ssh_connect_timeout_secs: u16,
     #[serde(default)]
     highlight_rules: Option<Vec<(String, [u8; 3], bool)>>,
     #[serde(default)]
@@ -931,13 +1108,19 @@ impl Default for UiSettings {
         Self {
             terminal_appearance: appearance::Appearance::default(),
             theme: THEME_NAMES[0].into(),
+            density: UiDensity::Compact,
             font_size: DEFAULT_TERM_FONT,
             auto_reconnect: false,
             copy_on_select: false,
+            auto_log_remote: false,
+            confirm_multiline_paste: true,
             scroll_speed: DEFAULT_SCROLL_SPEED,
             terminal_scroll_speed: DEFAULT_TERMINAL_SCROLL_SPEED,
             vault_ttl_secs: DEFAULT_VAULT_TTL_SECS,
             sidebar_visible: true,
+            ssh_engine: default_ssh_engine(),
+            ssh_keepalive_secs: default_keepalive_secs(),
+            ssh_connect_timeout_secs: default_connect_timeout_secs(),
             highlight_rules: None,
             highlight: None,
         }
@@ -994,10 +1177,16 @@ struct App {
     db: Database,
     context: Option<egui::Context>,
     styled_theme: Option<usize>,
+    styled_density: Option<UiDensity>,
     devices: Vec<SavedSession>,
     device_indices: Vec<usize>,
     applied_filter: String,
+    sidebar_tab: SidebarTab,
+    protocol_filter: ProtocolFilter,
+    recent_connections: Vec<RecentConnection>,
     composer_open: bool,
+    command_history: Vec<String>,
+    command_history_cursor: Option<usize>,
     runtime_rss_mib: usize,
     last_memory_check: Instant,
     heap_trim_at: Option<Instant>,
@@ -1022,6 +1211,9 @@ struct App {
     show_sidebar: bool,
     highlight: bool,
     broadcast: bool,
+    sync_input: bool,
+    paste_confirm: Option<PasteConfirmState>,
+    sessions_filter: String,
     commands: Vec<Command>,
     editor: Option<EditorState>,
     import_open: bool,
@@ -1036,6 +1228,10 @@ struct App {
     search: String,
     search_open: bool,
     search_focus: bool,
+    search_case: bool,
+    search_regex: bool,
+    search_cursor: usize,
+    search_active_line: Option<i32>,
     tunnels: TunnelManager,
     show_tunnels: bool,
     t_kind: String,
@@ -1054,7 +1250,11 @@ struct App {
     pending_connections: Vec<connections::Pending>,
     queued_connections: VecDeque<connections::Queued>,
     sftp_new: String,
+    sftp_upload_path: String,
+    sftp_rename: Option<SftpRenameState>,
     split: bool,
+    split_dir: SplitDirection,
+    split_secondary: usize,
     grid: bool,
     auto_reconnect: bool,
     hl_rules: Vec<(String, [u8; 3], bool)>,
@@ -1072,29 +1272,47 @@ struct App {
     cl_content: String,
     cl_vendor: String,
     cl_tags: String,
+    cl_execute_mode: String,
+    cl_risk_level: String,
     cl_filter: String,
     cl_msg: String,
     command_bar_filter: String,
+    template_prompt: Option<TemplatePromptState>,
+    risk_confirm: Option<RiskConfirmState>,
     rb_id: Option<String>,
     rb_name: String,
     rb_script: String,
     rb_msg: String,
-    show_subnet: bool,
+    show_toolbox: bool,
+    toolbox_tab: net_tools::ToolTab,
     sub_ip: String,
     sub_prefix: u32,
-    show_ping: bool,
+    sub_split_prefix: u32,
+    sub6_ip: String,
+    sub6_prefix: u32,
+    iso_area: String,
+    iso_loopback: String,
+    iso_nsel: String,
+    iso_decode_input: String,
+    tcp_host: String,
+    tcp_ports: String,
+    tcp_timeout_ms: u64,
+    tcp_out: String,
+    tcp_rx: Option<Receiver<String>>,
     ping_host: String,
     ping_count: u32,
     ping_out: String,
     ping_rx: Option<Receiver<String>>,
-    show_trace: bool,
     trace_host: String,
     trace_out: String,
     trace_rx: Option<Receiver<String>>,
-    show_dns: bool,
     dns_host: String,
     dns_out: String,
     dns_rx: Option<Receiver<String>>,
+    logs_viewer: LogsViewerState,
+    restore_backup: RestoreBackupState,
+    command_palette: Option<command_palette::CommandPaletteState>,
+    settings_tab: SettingsTab,
     flash: String,
     show_targets: bool,
     show_help: bool,
@@ -1222,10 +1440,16 @@ impl App {
             db,
             context: None,
             styled_theme: None,
+            styled_density: None,
             devices: Vec::new(),
             device_indices: Vec::new(),
             applied_filter: String::new(),
+            sidebar_tab: SidebarTab::All,
+            protocol_filter: ProtocolFilter::All,
+            recent_connections: Vec::new(),
             composer_open: false,
+            command_history: Vec::new(),
+            command_history_cursor: None,
             runtime_rss_mib: 0,
             last_memory_check: Instant::now(),
             heap_trim_at: Some(Instant::now() + Duration::from_secs(2)),
@@ -1250,6 +1474,9 @@ impl App {
             show_sidebar: true,
             highlight: true,
             broadcast: false,
+            sync_input: false,
+            paste_confirm: None,
+            sessions_filter: String::new(),
             commands: Vec::new(),
             editor: None,
             import_open: false,
@@ -1264,6 +1491,10 @@ impl App {
             search: String::new(),
             search_open: false,
             search_focus: false,
+            search_case: false,
+            search_regex: false,
+            search_cursor: 0,
+            search_active_line: None,
             tunnels: TunnelManager::new(),
             show_tunnels: false,
             t_kind: "local".into(),
@@ -1282,7 +1513,11 @@ impl App {
             pending_connections: Vec::new(),
             queued_connections: VecDeque::new(),
             sftp_new: String::new(),
+            sftp_upload_path: String::new(),
+            sftp_rename: None,
             split: false,
+            split_dir: SplitDirection::Vertical,
+            split_secondary: 1,
             grid: false,
             auto_reconnect: false,
             hl_rules: vec![
@@ -1312,29 +1547,47 @@ impl App {
             cl_content: String::new(),
             cl_vendor: String::new(),
             cl_tags: String::new(),
+            cl_execute_mode: "send".into(),
+            cl_risk_level: "low".into(),
             cl_filter: String::new(),
             cl_msg: String::new(),
             command_bar_filter: String::new(),
+            template_prompt: None,
+            risk_confirm: None,
             rb_id: None,
             rb_name: String::new(),
             rb_script: String::new(),
             rb_msg: String::new(),
-            show_subnet: false,
-            sub_ip: "192.168.1.10".into(),
+            show_toolbox: false,
+            toolbox_tab: net_tools::ToolTab::SubnetV4,
+            sub_ip: "10.255.0.1".into(),
             sub_prefix: 24,
-            show_ping: false,
+            sub_split_prefix: 26,
+            sub6_ip: "2001:db8:abcd::1".into(),
+            sub6_prefix: 48,
+            iso_area: "49.0001".into(),
+            iso_loopback: "10.255.0.1".into(),
+            iso_nsel: "00".into(),
+            iso_decode_input: "49.0001.0102.5500.0001.00".into(),
+            tcp_host: String::new(),
+            tcp_ports: "22, 23, 80, 179, 443, 830".into(),
+            tcp_timeout_ms: 1500,
+            tcp_out: String::new(),
+            tcp_rx: None,
             ping_host: String::new(),
             ping_count: 4,
             ping_out: String::new(),
             ping_rx: None,
-            show_trace: false,
             trace_host: String::new(),
             trace_out: String::new(),
             trace_rx: None,
-            show_dns: false,
             dns_host: String::new(),
             dns_out: String::new(),
             dns_rx: None,
+            logs_viewer: LogsViewerState::default(),
+            restore_backup: RestoreBackupState::default(),
+            command_palette: None,
+            settings_tab: SettingsTab::Appearance,
             flash: String::new(),
             show_targets: false,
             show_help: false,
@@ -1381,6 +1634,7 @@ impl App {
         app.commands = app.db.list_commands().unwrap_or_default();
         app.refresh_folders();
         app.refresh_devices();
+        app.refresh_recent();
         app.load_ui_settings();
         app
     }
@@ -1398,6 +1652,7 @@ impl App {
         self.terminal_scroll_speed = settings.terminal_scroll_speed.clamp(40.0, 320.0);
         self.theme_idx = theme_index(&settings.theme);
         set_theme(theme_for(self.theme_idx));
+        set_density(settings.density);
         self.vault_ttl_secs = settings.vault_ttl_secs.max(60);
         self.show_sidebar = settings.sidebar_visible;
         if let Some(rules) = &settings.highlight_rules {
@@ -1709,94 +1964,1064 @@ impl App {
         let mut open = true;
         egui::Window::new("Settings")
             .open(&mut open)
+            .collapsible(false)
             .resizable(false)
             .vscroll(true)
-            .default_height(640.0)
             .constrain_to(ctx.content_rect())
-            .max_height((ctx.content_rect().height() - 80.0).max(180.0))
-            .default_width(560.0)
+            .max_height((ctx.content_rect().height() - 72.0).max(200.0))
+            .default_width(540.0)
             .show(ctx, |ui| {
                 let mut changed = false;
-                ui.heading("Appearance");
-                ui.horizontal(|ui| {
-                    ui.label("UI theme");
-                    egui::ComboBox::from_id_salt("settings-theme")
-                        .selected_text(theme_name(self.theme_idx))
-                        .show_ui(ui, |ui| {
-                            for (index, name) in THEME_NAMES.iter().enumerate() {
-                                if ui
-                                    .selectable_value(&mut self.theme_idx, index, *name)
-                                    .changed()
-                                {
-                                    set_theme(theme_for(index));
-                                    changed = true;
-                                }
+                segmented_tabs(
+                    ui,
+                    &mut self.settings_tab,
+                    &[
+                        (SettingsTab::Appearance, "Appearance"),
+                        (SettingsTab::Terminal, "Terminal"),
+                        (SettingsTab::Network, "SSH & Network"),
+                        (SettingsTab::Vault, "Vault & Backup"),
+                    ],
+                );
+                ui.add_space(6.0);
+                match self.settings_tab {
+                    SettingsTab::Appearance => {
+                        section_header(ui, "Interface");
+                        form_grid("settings-ui-grid", ui, |ui| {
+                            ui.label("UI theme");
+                            egui::ComboBox::from_id_salt("settings-theme")
+                                .selected_text(theme_name(self.theme_idx))
+                                .width(200.0)
+                                .show_ui(ui, |ui| {
+                                    for (index, name) in THEME_NAMES.iter().enumerate() {
+                                        if ui
+                                            .selectable_value(&mut self.theme_idx, index, *name)
+                                            .changed()
+                                        {
+                                            set_theme(theme_for(index));
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("UI density");
+                            let mut cur_density = self.ui_settings.density;
+                            if segmented_tabs(
+                                ui,
+                                &mut cur_density,
+                                &[
+                                    (UiDensity::Compact, "Compact (Pro)"),
+                                    (UiDensity::Standard, "Standard"),
+                                ],
+                            ) {
+                                self.ui_settings.density = cur_density;
+                                set_density(cur_density);
+                                changed = true;
+                            }
+                            ui.end_row();
+                        });
+                        ui.add_space(4.0);
+                        ui.separator();
+                        section_header(ui, "Terminal typography & palette");
+                        let old_font_size = self.font_size;
+                        let (appearance_changed, font_changed) =
+                            self.ui_settings.terminal_appearance.controls(
+                                ui,
+                                &self.terminal_fonts,
+                                &mut self.font_size,
+                                bg(),
+                                text_c(),
+                            );
+                        changed |= appearance_changed;
+                        if font_changed {
+                            self.install_selected_fonts(ctx);
+                            ctx.request_repaint();
+                        }
+                        if font_changed || old_font_size != self.font_size {
+                            for session in &mut self.sessions {
+                                session.scroll_pixels = 0.0;
+                            }
+                        }
+                    }
+                    SettingsTab::Terminal => {
+                        section_header(ui, "Interaction");
+                        changed |= ui
+                            .checkbox(
+                                &mut self.ui_settings.copy_on_select,
+                                "Copy selection to clipboard automatically",
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(&mut self.highlight, "Enable output keyword highlighting")
+                            .changed();
+                        changed |= ui
+                            .checkbox(&mut self.auto_reconnect, "Auto-reconnect dropped sessions")
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut self.ui_settings.auto_log_remote,
+                                "Auto-start session logging for new SSH / Telnet / Serial tabs",
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut self.ui_settings.confirm_multiline_paste,
+                                "Confirm before pasting multi-line text into remote terminals",
+                            )
+                            .changed();
+                        ui.add_space(6.0);
+                        section_header(ui, "Scrolling");
+                        form_grid("settings-scroll-grid", ui, |ui| {
+                            ui.label("List / sidebar speed");
+                            changed |= ui
+                                .add(egui::Slider::new(&mut self.scroll_speed, 40.0..=200.0))
+                                .changed();
+                            ui.end_row();
+                            ui.label("Terminal scroll speed");
+                            changed |= ui
+                                .add(egui::Slider::new(
+                                    &mut self.terminal_scroll_speed,
+                                    40.0..=320.0,
+                                ))
+                                .changed();
+                            ui.end_row();
+                        });
+                        ui.label(
+                            egui::RichText::new(
+                                "Scroll speed applies immediately (higher is faster, smooth 60 fps).",
+                            )
+                            .small()
+                            .color(muted()),
+                        );
+                    }
+                    SettingsTab::Network => {
+                        section_header(ui, "SSH defaults");
+                        form_grid("settings-ssh-grid", ui, |ui| {
+                            ui.label("SSH engine");
+                            egui::ComboBox::from_id_salt("settings-ssh-engine")
+                                .selected_text(if self.ui_settings.ssh_engine == "native" {
+                                    "Native Rust (russh)"
+                                } else {
+                                    "OpenSSH subprocess (default)"
+                                })
+                                .width(220.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.ui_settings.ssh_engine,
+                                            "openssh".into(),
+                                            "OpenSSH subprocess (default)",
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.ui_settings.ssh_engine,
+                                            "native".into(),
+                                            "Native Rust (russh)",
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("ServerAliveInterval");
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut self.ui_settings.ssh_keepalive_secs)
+                                        .range(0..=600)
+                                        .suffix(" s"),
+                                )
+                                .changed();
+                            ui.end_row();
+
+                            ui.label("ConnectTimeout");
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(
+                                        &mut self.ui_settings.ssh_connect_timeout_secs,
+                                    )
+                                    .range(3..=120)
+                                    .suffix(" s"),
+                                )
+                                .changed();
+                            ui.end_row();
+                        });
+                        ui.label(
+                            egui::RichText::new(
+                                "Host key verification is always enforced (StrictHostKeyChecking never disabled).",
+                            )
+                            .small()
+                            .color(muted()),
+                        );
+                    }
+                    SettingsTab::Vault => {
+                        section_header(ui, "Credential vault");
+                        self.vault_panel(ui);
+                        ui.add_space(6.0);
+                        ui.separator();
+                        section_header(ui, "Backup & inventory portability");
+                        ui.horizontal(|ui| {
+                            if ui.compact("Export encrypted backup…").clicked() {
+                                self.export_open = true;
+                                self.export_error = None;
+                                self.export_msg = None;
+                                self.export_password.clear();
+                                self.export_confirm.clear();
+                            }
+                            if ui.compact("Restore backup…").clicked() {
+                                self.restore_backup.open = true;
+                                self.restore_backup.error = None;
+                                self.restore_backup.msg = None;
+                            }
+                            if ui.compact("Export CSV").clicked() {
+                                self.export_devices_csv();
                             }
                         });
-                });
-                let old_font_size = self.font_size;
-                let (appearance_changed, font_changed) =
-                    self.ui_settings.terminal_appearance.controls(
-                        ui,
-                        &self.terminal_fonts,
-                        &mut self.font_size,
-                        bg(),
-                        text_c(),
-                    );
-                changed |= appearance_changed;
-                if font_changed {
-                    self.install_selected_fonts(ctx);
-                    ctx.request_repaint();
-                }
-                if font_changed || old_font_size != self.font_size {
-                    for session in &mut self.sessions {
-                        session.scroll_pixels = 0.0;
                     }
                 }
-                ui.separator();
-                ui.heading("Terminal");
-                changed |= ui
-                    .checkbox(
-                        &mut self.ui_settings.copy_on_select,
-                        "Copy selection to clipboard automatically",
-                    )
-                    .changed();
-                ui.horizontal(|ui| {
-                    ui.label("List / sidebar scroll speed");
-                    changed |= ui
-                        .add(egui::Slider::new(&mut self.scroll_speed, 40.0..=200.0))
-                        .changed();
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Terminal scroll speed");
-                    changed |= ui
-                        .add(egui::Slider::new(
-                            &mut self.terminal_scroll_speed,
-                            40.0..=320.0,
-                        ))
-                        .changed();
-                });
-                ui.label(
-                    egui::RichText::new(
-                        "Scroll speed applies instantly (higher is faster, 60 fps smooth).",
-                    )
-                    .small()
-                    .color(muted()),
-                );
-                ui.separator();
-                ui.heading("General");
-                changed |= ui
-                    .checkbox(&mut self.auto_reconnect, "Auto-reconnect dropped sessions")
-                    .changed();
-                ui.separator();
-                ui.heading("Security");
-                self.vault_panel(ui);
                 if changed {
                     self.save_ui_settings();
                 }
             });
         if !open {
             self.show_settings = false;
+        }
+    }
+
+    fn command_palette_window(&mut self, ctx: &egui::Context) {
+        let Some(mut palette) = self.command_palette.take() else {
+            return;
+        };
+        let mut close = false;
+        let mut chosen = None;
+        let (down, up, enter, escape) = ctx.input_mut(|input| {
+            (
+                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+            )
+        });
+        let mut moved = false;
+        let modal = egui::Modal::new(egui::Id::new("opsterm-command-palette"))
+            .frame(modal_frame(ctx))
+            .backdrop_color(Color32::from_black_alpha(145))
+            .show(ctx, |ui| {
+                ui.set_width(540.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Command Palette").strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new("↑↓ move · ↵ run · esc close")
+                                .small()
+                                .color(muted()),
+                        );
+                    });
+                });
+                ui.add_space(4.0);
+                let before = palette.query.clone();
+                let search = ui.add(
+                    egui::TextEdit::singleline(&mut palette.query)
+                        .hint_text("Type an action, tool, theme, tab, device, or saved command…")
+                        .desired_width(f32::INFINITY),
+                );
+                if palette.focus {
+                    search.request_focus();
+                    palette.focus = false;
+                }
+                if palette.query != before {
+                    palette.selected = 0;
+                }
+                ui.add_space(4.0);
+                let items = self.command_palette_entries(&palette.query);
+                if items.is_empty() {
+                    palette.selected = 0;
+                } else {
+                    palette.selected = palette.selected.min(items.len() - 1);
+                    if down {
+                        palette.selected = (palette.selected + 1) % items.len();
+                        moved = true;
+                    }
+                    if up {
+                        palette.selected = (palette.selected + items.len() - 1) % items.len();
+                        moved = true;
+                    }
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("cmd-palette-scroll")
+                    .max_height(340.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if items.is_empty() {
+                            empty_state(
+                                ui,
+                                "No matching commands",
+                                "Try another keyword or clear the filter.",
+                            );
+                            return;
+                        }
+                        for (index, item) in items.iter().enumerate() {
+                            let selected = index == palette.selected;
+                            let row_resp = egui::Frame::NONE
+                                .fill(if selected {
+                                    card()
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(if selected {
+                                    Stroke::new(1.0, border_strong())
+                                } else {
+                                    Stroke::NONE
+                                })
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        let cat_color = match item.category {
+                                            "Device" => info(),
+                                            "Tab" => ok(),
+                                            "Command" => warn(),
+                                            "Theme" => accent(),
+                                            _ => muted(),
+                                        };
+                                        pill(ui, item.category, cat_color);
+                                        ui.label(
+                                            egui::RichText::new(&item.title)
+                                                .strong()
+                                                .color(if selected { accent() } else { text_c() }),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&item.detail)
+                                                    .small()
+                                                    .color(muted()),
+                                            )
+                                            .truncate(),
+                                        );
+                                        if !item.shortcut.is_empty() {
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| keycap(ui, item.shortcut),
+                                            );
+                                        }
+                                    });
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+                            if selected && moved {
+                                row_resp.scroll_to_me(Some(Align::Center));
+                            }
+                            if row_resp.clicked() {
+                                chosen = Some(item.action.clone());
+                            }
+                        }
+                    });
+                if enter {
+                    if let Some(item) = items.get(palette.selected) {
+                        chosen = Some(item.action.clone());
+                    }
+                }
+            });
+        if escape || modal.should_close() {
+            close = true;
+        }
+        if let Some(action) = chosen {
+            close = true;
+            self.execute_palette_action(action);
+        }
+        if !close {
+            self.command_palette = Some(palette);
+        }
+    }
+
+    fn template_prompt_window(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.template_prompt.take() else {
+            return;
+        };
+        let mut cancel = false;
+        let mut run = false;
+        let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let modal = egui::Modal::new(egui::Id::new("opsterm-template-prompt"))
+            .frame(modal_frame(ctx))
+            .backdrop_color(Color32::from_black_alpha(145))
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&state.command_name).strong());
+                    risk_badge(ui, &state.risk_level);
+                });
+                ui.label(
+                    egui::RichText::new("Fill template variables before dispatching:")
+                        .small()
+                        .color(muted()),
+                );
+                ui.add_space(4.0);
+                form_grid("tpl-vars-grid", ui, |ui| {
+                    for (i, var) in state.variables.iter().enumerate() {
+                        ui.label(egui::RichText::new(var).monospace().color(accent()));
+                        let val = state.values.entry(var.clone()).or_default();
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(val)
+                                .desired_width(290.0)
+                                .hint_text(format!("value for {{{{{var}}}}}")),
+                        );
+                        if state.focus_first && i == 0 {
+                            resp.request_focus();
+                            state.focus_first = false;
+                        }
+                        if resp.lost_focus() && ui.input(|inp| inp.key_pressed(egui::Key::Enter)) {
+                            run = true;
+                        }
+                        ui.end_row();
+                    }
+                });
+                let preview = command_palette::render_template(&state.template, &state.values);
+                ui.add_space(4.0);
+                card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(egui::RichText::new(&preview).monospace().color(text_c()));
+                });
+                let ready = state.variables.iter().all(|v| {
+                    !state
+                        .values
+                        .get(v)
+                        .map(String::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .is_empty()
+                });
+                dialog_footer(
+                    ui,
+                    |_| {},
+                    |ui| {
+                        let cta = if state.execute_mode == "insert" {
+                            "Insert"
+                        } else {
+                            "Send"
+                        };
+                        if ui.add_enabled(ready, primary_button(cta)).clicked() {
+                            run = true;
+                        }
+                        if ui.compact("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    },
+                );
+            });
+        if escape || modal.should_close() {
+            cancel = true;
+        }
+        if run && !cancel {
+            let rendered = command_palette::render_template(&state.template, &state.values);
+            self.execute_command_text(
+                &state.command_name,
+                &rendered,
+                &state.execute_mode,
+                &state.risk_level,
+            );
+        } else if !cancel {
+            self.template_prompt = Some(state);
+        }
+    }
+
+    fn risk_confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.risk_confirm.take() else {
+            return;
+        };
+        let mut cancel = false;
+        let mut proceed = false;
+        let mut insert_only = false;
+        let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let modal = egui::Modal::new(egui::Id::new("opsterm-risk-confirm"))
+            .frame(modal_frame(ctx))
+            .backdrop_color(Color32::from_black_alpha(155))
+            .show(ctx, |ui| {
+                ui.set_width(430.0);
+                ui.horizontal(|ui| {
+                    risk_badge(ui, "high");
+                    ui.label(egui::RichText::new("Confirm high-risk command").strong());
+                });
+                ui.label(
+                    egui::RichText::new(format!(
+                        "“{}” is marked high-risk. Verify the exact command before execution:",
+                        state.command_name
+                    ))
+                    .small()
+                    .color(muted()),
+                );
+                ui.add_space(4.0);
+                card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(&state.rendered)
+                            .monospace()
+                            .color(danger()),
+                    );
+                });
+                dialog_footer(
+                    ui,
+                    |ui| {
+                        if ui.compact("Insert only").clicked() {
+                            insert_only = true;
+                        }
+                    },
+                    |ui| {
+                        if ui.add(danger_button("Execute command")).clicked() {
+                            proceed = true;
+                        }
+                        if ui.compact("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    },
+                );
+            });
+        if escape || modal.should_close() {
+            cancel = true;
+        }
+        if insert_only {
+            self.dispatch_command_with_mode(&state.rendered, "insert");
+        } else if proceed {
+            self.dispatch_command_with_mode(&state.rendered, &state.execute_mode);
+        } else if !cancel {
+            self.risk_confirm = Some(state);
+        }
+    }
+
+    fn network_toolbox_window(&mut self, ctx: &egui::Context) {
+        if !self.show_toolbox {
+            return;
+        }
+        let mut open = true;
+        let mut copy_text: Option<String> = None;
+        egui::Window::new("Network Toolbox")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(580.0)
+            .default_height(400.0)
+            .show(ctx, |ui| {
+                segmented_tabs(ui, &mut self.toolbox_tab, &net_tools::ToolTab::ALL);
+                ui.add_space(6.0);
+                match self.toolbox_tab {
+                    net_tools::ToolTab::SubnetV4 => {
+                        ui.horizontal(|ui| {
+                            ui.label("IPv4 / CIDR");
+                            ui.add(egui::TextEdit::singleline(&mut self.sub_ip).desired_width(170.0));
+                            ui.label("/");
+                            ui.add(egui::DragValue::new(&mut self.sub_prefix).range(0..=32));
+                            ui.add_space(8.0);
+                            ui.label("Split → /");
+                            ui.add(egui::DragValue::new(&mut self.sub_split_prefix).range(1..=32));
+                        });
+                        ui.add_space(4.0);
+                        if let Some(s) = net_tools::ipv4_subnet(&self.sub_ip, self.sub_prefix) {
+                            card_frame().show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                form_grid("ipv4-out", ui, |ui| {
+                                    for (k, v) in [
+                                        ("CIDR", s.cidr.as_str()),
+                                        ("Network", s.network.as_str()),
+                                        ("Broadcast", s.broadcast.as_str()),
+                                        ("Netmask", s.netmask.as_str()),
+                                        ("Wildcard", s.wildcard.as_str()),
+                                        ("Usable range", &format!("{} – {}", s.first_usable, s.last_usable)),
+                                        ("Usable / Total", &format!("{} / {}", s.usable_hosts, s.total_addresses)),
+                                        ("Scope", s.scope),
+                                    ] {
+                                        ui.label(egui::RichText::new(k).small().color(muted()));
+                                        ui.label(egui::RichText::new(v).monospace().color(text_c()));
+                                        ui.end_row();
+                                    }
+                                });
+                            });
+                            if self.sub_split_prefix > self.sub_prefix {
+                                ui.add_space(4.0);
+                                section_header(ui, &format!("Subnet split (/{})", self.sub_split_prefix));
+                                match net_tools::ipv4_split(&self.sub_ip, self.sub_prefix, self.sub_split_prefix, 64) {
+                                    Ok(rows) => {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("ipv4-split-scroll")
+                                            .max_height(150.0)
+                                            .show(ui, |ui| {
+                                                for row in &rows {
+                                                    ui.label(egui::RichText::new(row).monospace().small().color(text_c()));
+                                                }
+                                            });
+                                    }
+                                    Err(err) => {
+                                        ui.colored_label(danger(), err);
+                                    }
+                                }
+                            }
+                        } else {
+                            ui.colored_label(danger(), "Invalid IPv4 address or prefix.");
+                        }
+                    }
+                    net_tools::ToolTab::SubnetV6 => {
+                        ui.horizontal(|ui| {
+                            ui.label("IPv6 / Prefix");
+                            ui.add(egui::TextEdit::singleline(&mut self.sub6_ip).desired_width(260.0));
+                            ui.label("/");
+                            ui.add(egui::DragValue::new(&mut self.sub6_prefix).range(0..=128));
+                        });
+                        ui.add_space(4.0);
+                        if let Some(s) = net_tools::ipv6_subnet(&self.sub6_ip, self.sub6_prefix) {
+                            card_frame().show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                form_grid("ipv6-out", ui, |ui| {
+                                    for (k, v) in [
+                                        ("Compressed", s.compressed.as_str()),
+                                        ("Expanded", s.expanded.as_str()),
+                                        ("Network", s.network.as_str()),
+                                        ("Last address", s.last.as_str()),
+                                        ("/64 blocks", s.slash64_blocks.as_str()),
+                                        ("Scope", s.scope),
+                                    ] {
+                                        ui.label(egui::RichText::new(k).small().color(muted()));
+                                        ui.label(egui::RichText::new(v).monospace().color(text_c()));
+                                        ui.end_row();
+                                    }
+                                });
+                            });
+                            if ui.compact("Copy expanded").clicked() {
+                                copy_text = Some(s.expanded);
+                            }
+                        } else {
+                            ui.colored_label(danger(), "Invalid IPv6 address or prefix.");
+                        }
+                    }
+                    net_tools::ToolTab::IsoNet => {
+                        section_header(ui, "Encode IS-IS ISO NET from Loopback");
+                        form_grid("iso-encode-grid", ui, |ui| {
+                            ui.label("Area ID");
+                            ui.add(egui::TextEdit::singleline(&mut self.iso_area).desired_width(140.0));
+                            ui.end_row();
+                            ui.label("Loopback IPv4");
+                            ui.add(egui::TextEdit::singleline(&mut self.iso_loopback).desired_width(160.0));
+                            ui.end_row();
+                            ui.label("NSEL");
+                            ui.add(egui::TextEdit::singleline(&mut self.iso_nsel).desired_width(60.0));
+                            ui.end_row();
+                        });
+                        ui.add_space(4.0);
+                        match net_tools::encode_iso_net(&self.iso_area, &self.iso_loopback, &self.iso_nsel) {
+                            Ok(net) => {
+                                card_frame().show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(&net).monospace().strong().color(accent()));
+                                        if ui.compact("Copy NET").clicked() {
+                                            copy_text = Some(net.clone());
+                                        }
+                                    });
+                                });
+                            }
+                            Err(err) => {
+                                ui.colored_label(danger(), err);
+                            }
+                        }
+                        ui.add_space(6.0);
+                        ui.separator();
+                        section_header(ui, "Decode ISO NET");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.iso_decode_input)
+                                .desired_width(320.0)
+                                .hint_text("49.0001.0102.5500.0001.00"),
+                        );
+                        match net_tools::decode_iso_net(&self.iso_decode_input) {
+                            Ok((area, sys_id, ip, nsel)) => {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Area: {area}   ·   System ID: {sys_id}   ·   Loopback: {}   ·   NSEL: {nsel}",
+                                        ip.as_deref().unwrap_or("(non-IPv4)")
+                                    ))
+                                    .monospace()
+                                    .small()
+                                    .color(ok()),
+                                );
+                            }
+                            Err(err) => {
+                                ui.label(egui::RichText::new(err).small().color(muted()));
+                            }
+                        }
+                    }
+                    net_tools::ToolTab::TcpProbe => {
+                        form_grid("tcp-probe-grid", ui, |ui| {
+                            ui.label("Host / IP");
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.tcp_host)
+                                    .desired_width(220.0)
+                                    .hint_text("10.0.0.1 or router.local"),
+                            );
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                self.run_tcp_probe();
+                            }
+                            ui.end_row();
+                            ui.label("Ports");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.tcp_ports)
+                                        .desired_width(220.0),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut self.tcp_timeout_ms)
+                                        .range(200..=5000)
+                                        .suffix(" ms"),
+                                );
+                                if ui.add(primary_button("Probe")).clicked() {
+                                    self.run_tcp_probe();
+                                }
+                            });
+                            ui.end_row();
+                        });
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("tcp-probe-out")
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(&self.tcp_out).monospace().color(text_c()));
+                            });
+                    }
+                    net_tools::ToolTab::Ping => {
+                        ui.horizontal(|ui| {
+                            ui.label("Host");
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.ping_host).desired_width(220.0),
+                            );
+                            ui.label("Count");
+                            ui.add(egui::DragValue::new(&mut self.ping_count).range(1..=20));
+                            if ui.add(primary_button("Ping")).clicked()
+                                || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                            {
+                                self.run_ping();
+                            }
+                            if !self.ping_out.is_empty() && ui.compact("Copy").clicked() {
+                                copy_text = Some(self.ping_out.clone());
+                            }
+                        });
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("ping-out-scroll")
+                            .max_height(260.0)
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(&self.ping_out).monospace().color(text_c()));
+                            });
+                    }
+                    net_tools::ToolTab::Traceroute => {
+                        ui.horizontal(|ui| {
+                            ui.label("Host");
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.trace_host).desired_width(260.0),
+                            );
+                            if ui.add(primary_button("Trace")).clicked()
+                                || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                            {
+                                self.run_trace();
+                            }
+                            if !self.trace_out.is_empty() && ui.compact("Copy").clicked() {
+                                copy_text = Some(self.trace_out.clone());
+                            }
+                        });
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("trace-out-scroll")
+                            .max_height(260.0)
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(&self.trace_out).monospace().color(text_c()));
+                            });
+                    }
+                    net_tools::ToolTab::Dns => {
+                        ui.horizontal(|ui| {
+                            ui.label("Host");
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.dns_host).desired_width(260.0),
+                            );
+                            if ui.add(primary_button("Lookup")).clicked()
+                                || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                            {
+                                self.run_dns();
+                            }
+                            if !self.dns_out.is_empty() && ui.compact("Copy").clicked() {
+                                copy_text = Some(self.dns_out.clone());
+                            }
+                        });
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("dns-out-scroll")
+                            .max_height(260.0)
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(&self.dns_out).monospace().color(text_c()));
+                            });
+                    }
+                }
+            });
+        if let Some(text) = copy_text {
+            self.copy_to_clipboard(ctx, text);
+        }
+        if !open {
+            self.show_toolbox = false;
+        }
+    }
+
+    fn logs_viewer_window(&mut self, ctx: &egui::Context) {
+        if !self.logs_viewer.open {
+            return;
+        }
+        let mut open = true;
+        let mut refresh = false;
+        let mut load_path: Option<String> = None;
+        let mut copy_text: Option<String> = None;
+        let mut delete_path: Option<String> = None;
+        egui::Window::new("Session Logs")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(780.0)
+            .default_height(460.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.logs_viewer.filter)
+                            .hint_text("Filter log files…")
+                            .desired_width(200.0),
+                    );
+                    if ui.compact("Refresh").clicked() {
+                        refresh = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(path) = self.logs_viewer.selected_path.clone() {
+                            if ui.add(danger_ghost_button("Delete file")).clicked() {
+                                delete_path = Some(path);
+                            }
+                            if ui.compact("Copy content").clicked() {
+                                copy_text = Some(self.logs_viewer.content.clone());
+                            }
+                        }
+                    });
+                });
+                ui.separator();
+                let needle = self.logs_viewer.filter.trim().to_lowercase();
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(230.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("logs-list-scroll")
+                            .max_height(370.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if self.logs_viewer.entries.is_empty() {
+                                    empty_state(
+                                        ui,
+                                        "No session logs yet",
+                                        "Start logging from Session → Start logging or the LOG status pill.",
+                                    );
+                                }
+                                for entry in &self.logs_viewer.entries {
+                                    let title = entry
+                                        .label
+                                        .as_deref()
+                                        .unwrap_or(&entry.file_path);
+                                    if !needle.is_empty()
+                                        && !title.to_lowercase().contains(&needle)
+                                        && !entry.file_path.to_lowercase().contains(&needle)
+                                    {
+                                        continue;
+                                    }
+                                    let selected = self.logs_viewer.selected_path.as_deref()
+                                        == Some(entry.file_path.as_str());
+                                    let label = format!(
+                                        "{}  ({})",
+                                        truncate_label(title, 26),
+                                        human_bytes(entry.size_bytes.max(0) as u64)
+                                    );
+                                    if ui
+                                        .selectable_label(selected, label)
+                                        .on_hover_text(&entry.file_path)
+                                        .clicked()
+                                    {
+                                        load_path = Some(entry.file_path.clone());
+                                    }
+                                }
+                            });
+                    });
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Search inside log").small().color(muted()));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.logs_viewer.content_search)
+                                    .hint_text("filter matching lines…")
+                                    .desired_width(240.0),
+                            );
+                        });
+                        egui::ScrollArea::both()
+                            .id_salt("log-content-scroll")
+                            .max_height(340.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if self.logs_viewer.selected_path.is_none() {
+                                    empty_state(ui, "Select a log file", "Choose a captured session on the left to inspect.");
+                                } else {
+                                    let q = self.logs_viewer.content_search.trim().to_lowercase();
+                                    if q.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(&self.logs_viewer.content)
+                                                .monospace()
+                                                .small()
+                                                .color(text_c()),
+                                        );
+                                    } else {
+                                        let filtered: String = self
+                                            .logs_viewer
+                                            .content
+                                            .lines()
+                                            .filter(|l| l.to_lowercase().contains(&q))
+                                            .collect::<Vec<_>>()
+                                            .join("\n");
+                                        ui.label(
+                                            egui::RichText::new(if filtered.is_empty() {
+                                                "(no matching lines)"
+                                            } else {
+                                                &filtered
+                                            })
+                                            .monospace()
+                                            .small()
+                                            .color(text_c()),
+                                        );
+                                    }
+                                }
+                            });
+                    });
+                });
+                if let Some(msg) = &self.logs_viewer.msg {
+                    ui.label(egui::RichText::new(msg).small().color(muted()));
+                }
+            });
+        if refresh {
+            self.refresh_logs();
+        }
+        if let Some(path) = load_path {
+            self.logs_viewer.selected_path = Some(path.clone());
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let slice = if bytes.len() > 512 * 1024 {
+                        &bytes[bytes.len() - 512 * 1024..]
+                    } else {
+                        &bytes[..]
+                    };
+                    self.logs_viewer.content = String::from_utf8_lossy(slice).into_owned();
+                    self.logs_viewer.msg = Some(format!(
+                        "Loaded {} ({})",
+                        path,
+                        human_bytes(bytes.len() as u64)
+                    ));
+                }
+                Err(e) => {
+                    self.logs_viewer.content.clear();
+                    self.logs_viewer.msg = Some(format!("Could not read log: {e}"));
+                }
+            }
+        }
+        if let Some(path) = delete_path {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    self.logs_viewer.selected_path = None;
+                    self.logs_viewer.content.clear();
+                    self.logs_viewer.msg = Some("Log file removed.".into());
+                    self.refresh_logs();
+                }
+                Err(e) => self.logs_viewer.msg = Some(format!("Delete failed: {e}")),
+            }
+        }
+        if let Some(text) = copy_text {
+            self.copy_to_clipboard(ctx, text);
+        }
+        if !open {
+            self.logs_viewer.open = false;
+        }
+    }
+
+    fn restore_backup_window(&mut self, ctx: &egui::Context) {
+        if !self.restore_backup.open {
+            return;
+        }
+        let mut open = true;
+        let mut run = false;
+        let mut close_btn = false;
+        egui::Window::new("Restore encrypted backup")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(500.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Decrypt an .opsterm-backup file and merge its folders, devices, commands, and runbooks.",
+                    )
+                    .small()
+                    .color(muted()),
+                );
+                ui.add_space(4.0);
+                form_grid("restore-backup-grid", ui, |ui| {
+                    ui.label("Backup file");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.restore_backup.path)
+                            .desired_width(340.0)
+                            .hint_text("/path/to/opsterm-backup-*.opsterm-backup"),
+                    );
+                    ui.end_row();
+                    ui.label("Password");
+                    let pw = ui.add(
+                        egui::TextEdit::singleline(&mut self.restore_backup.password)
+                            .password(true)
+                            .desired_width(240.0),
+                    );
+                    if pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        run = true;
+                    }
+                    ui.end_row();
+                });
+                ui.checkbox(
+                    &mut self.restore_backup.import_secrets,
+                    "Also restore encrypted credential secrets (when present)",
+                );
+                if let Some(err) = &self.restore_backup.error {
+                    ui.colored_label(danger(), err);
+                }
+                if let Some(msg) = &self.restore_backup.msg {
+                    ui.colored_label(ok(), msg);
+                }
+                dialog_footer(
+                    ui,
+                    |_| {},
+                    |ui| {
+                        if ui
+                            .add_enabled(
+                                !self.restore_backup.path.trim().is_empty()
+                                    && !self.restore_backup.password.is_empty(),
+                                primary_button("Restore"),
+                            )
+                            .clicked()
+                        {
+                            run = true;
+                        }
+                        if ui.compact("Close").clicked() {
+                            close_btn = true;
+                        }
+                    },
+                );
+            });
+        if run {
+            self.run_restore_backup();
+        }
+        if !open || close_btn {
+            self.restore_backup.open = false;
+            self.restore_backup.password.clear();
         }
     }
 
@@ -2562,6 +3787,7 @@ impl App {
                 session.wake.bind(ctx);
             }
             if let Some(saved) = request.saved.as_ref() {
+                session.tab_color = TabColor::from_tags(&saved.tags);
                 if saved
                     .settings_override
                     .as_ref()
@@ -2572,9 +3798,32 @@ impl App {
                     session.backspace = 0x08;
                 }
             }
+            let auto_log =
+                self.ui_settings.auto_log_remote && !matches!(session.origin, Origin::Local);
+            if auto_log && session.log_path.is_none() {
+                session.toggle_log();
+                if let Some(path) = session.log_path.clone() {
+                    let log_id = format!("log-{}-{}", session.id, chrono_like_timestamp());
+                    if self
+                        .db
+                        .record_log_start(
+                            &log_id,
+                            session.saved_id.as_deref(),
+                            Some(&session.title),
+                            &path,
+                        )
+                        .is_ok()
+                    {
+                        session.log_id = Some(log_id);
+                    }
+                }
+            }
             if let Some(index) = replace {
                 session.id = self.sessions[index].id;
                 session.broadcast_selected = self.sessions[index].broadcast_selected;
+                if self.sessions[index].tab_color != TabColor::None {
+                    session.tab_color = self.sessions[index].tab_color;
+                }
                 self.sessions[index] = session;
             } else {
                 // A connection finishing later must not silently join a live broadcast.
@@ -2646,8 +3895,8 @@ impl App {
                 proxy_jump: saved.proxy_jump.clone(),
                 name: Some(saved.name.clone()),
                 term: Some("xterm-256color".into()),
-                connect_timeout: Some(20),
-                server_alive_interval: Some(60),
+                connect_timeout: Some(self.ui_settings.ssh_connect_timeout_secs),
+                server_alive_interval: Some(self.ui_settings.ssh_keepalive_secs),
                 x11_forwarding: false,
                 forward_agent: false,
                 compression: false,
@@ -2659,7 +3908,7 @@ impl App {
                         .as_ref()
                         .and_then(|o| o.get("engine"))
                         .and_then(|v| v.as_str())
-                        .unwrap_or("openssh")
+                        .unwrap_or(&self.ui_settings.ssh_engine)
                         .to_string(),
                 ),
                 password: None,
@@ -2678,6 +3927,8 @@ impl App {
                 return;
             }
         };
+        let _ = self.db.touch_recent(Some(&saved.id), &saved.name);
+        self.refresh_recent();
         self.queue_connection(
             connections::Request {
                 title: saved.name.clone(),
@@ -2784,6 +4035,8 @@ impl App {
             .as_ref()
             .map(|u| format!("{u}@{}", spec.host))
             .unwrap_or_else(|| spec.host.clone());
+        let _ = self.db.touch_recent(None, &title);
+        self.refresh_recent();
         self.spawn_ssh(spec, title);
         self.quick.clear();
     }
@@ -2792,10 +4045,12 @@ impl App {
         if self.close_input_blocked
             || self.close_confirmation.active()
             || self.connect_palette.is_some()
+            || self.command_palette.is_some()
         {
             return;
         }
-        let mut bytes = command_input::normalize(&self.command).into_bytes();
+        let raw_text = self.command.clone();
+        let mut bytes = command_input::normalize(&raw_text).into_bytes();
         if with_enter && !bytes.ends_with(b"\r") {
             bytes.push(b'\r');
         }
@@ -2803,7 +4058,50 @@ impl App {
             return;
         }
         if self.dispatch_command(&bytes) && with_enter {
+            self.push_command_history(raw_text.trim());
             self.command.clear();
+            self.command_history_cursor = None;
+        }
+    }
+
+    fn push_command_history(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.command_history.last().map(String::as_str) != Some(text) {
+            self.command_history.push(text.to_string());
+            if self.command_history.len() > 100 {
+                self.command_history.remove(0);
+            }
+        }
+    }
+
+    fn navigate_command_history(&mut self, older: bool) {
+        if self.command_history.is_empty() {
+            return;
+        }
+        let next = match self.command_history_cursor {
+            None => {
+                if older {
+                    Some(self.command_history.len() - 1)
+                } else {
+                    None
+                }
+            }
+            Some(idx) => {
+                if older {
+                    Some(idx.saturating_sub(1))
+                } else if idx + 1 < self.command_history.len() {
+                    Some(idx + 1)
+                } else {
+                    None
+                }
+            }
+        };
+        self.command_history_cursor = next;
+        match next {
+            Some(i) => self.command = self.command_history[i].clone(),
+            None => self.command.clear(),
         }
     }
 
@@ -2854,11 +4152,95 @@ impl App {
     /// Terminal grid + keyboard input + mouse selection, drawn inside the card.
     fn terminal_pane(&mut self, ui: &mut egui::Ui, idx: usize) {
         if self.sessions.is_empty() {
+            let mut open_local = false;
+            let mut open_connect = false;
+            let mut open_palette = false;
+            let mut open_toolbox = false;
+            let mut connect_dev: Option<SavedSession> = None;
+            let favs: Vec<SavedSession> = self
+                .devices
+                .iter()
+                .filter(|d| d.is_favorite)
+                .take(8)
+                .cloned()
+                .collect();
             ui.centered_and_justified(|ui| {
-                ui.label(
-                    egui::RichText::new("No sessions — open a local shell with +").color(muted()),
-                );
+                ui.vertical_centered(|ui| {
+                    ui.add_space(24.0);
+                    card_frame().show(ui, |ui| {
+                        ui.set_max_width(480.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new("OpsTerm")
+                                    .size(20.0)
+                                    .strong()
+                                    .color(text_c()),
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "Multi-session NOC & Systems Terminal · SSH · Telnet · Serial · Local",
+                                )
+                                .small()
+                                .color(muted()),
+                            );
+                            ui.add_space(10.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.add(primary_button("Connect… (Ctrl+T)")).clicked() {
+                                    open_connect = true;
+                                }
+                                if ui.compact("Local shell").clicked() {
+                                    open_local = true;
+                                }
+                                if ui.compact("Command Palette (⌘K)").clicked() {
+                                    open_palette = true;
+                                }
+                                if ui.compact("Network Toolbox").clicked() {
+                                    open_toolbox = true;
+                                }
+                            });
+                            if !favs.is_empty() {
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new("PINNED FAVORITES")
+                                        .font(FontId::proportional(10.5))
+                                        .strong()
+                                        .color(muted()),
+                                );
+                                ui.add_space(2.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    for dev in &favs {
+                                        if ui
+                                            .compact(format!("★ {}", truncate_label(&dev.name, 24)))
+                                            .on_hover_text(format!(
+                                                "{} · {}:{}",
+                                                dev.protocol.to_uppercase(),
+                                                dev.host,
+                                                dev.port
+                                            ))
+                                            .clicked()
+                                        {
+                                            connect_dev = Some(dev.clone());
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    });
+                });
             });
+            if open_local {
+                self.new_local();
+            } else if open_connect {
+                self.open_connect_palette();
+            } else if open_palette {
+                self.open_command_palette();
+            } else if open_toolbox {
+                self.show_toolbox = true;
+            } else if let Some(dev) = connect_dev {
+                self.open_saved(&dev);
+            }
             return;
         }
         let idx = idx.min(self.sessions.len() - 1);
@@ -3175,13 +4557,82 @@ impl App {
                 hover,
                 rules: if self.highlight { &self.hl_rules } else { &[] },
                 search: &self.search,
+                search_case: self.search_case,
+                search_regex: self.search_regex,
+                search_active_line: if active == self.active {
+                    self.search_active_line
+                } else {
+                    None
+                },
             },
         );
 
+        // Floating scroll-to-bottom pill when viewing scrollback history.
+        if display_offset > 0 && grid.width() >= 180.0 && grid.height() >= 80.0 {
+            let pill_w = 112.0;
+            let pill_h = 22.0;
+            let pill_rect = Rect::from_min_size(
+                Pos2::new(grid.right() - pill_w - 10.0, grid.bottom() - pill_h - 8.0),
+                Vec2::new(pill_w, pill_h),
+            );
+            let jump_resp = ui.interact(
+                pill_rect,
+                ui.make_persistent_id(("scroll-bottom", self.sessions[active].id)),
+                egui::Sense::click(),
+            );
+            let fill = if jump_resp.hovered() {
+                accent()
+            } else {
+                card()
+            };
+            let fg = if jump_resp.hovered() { bg() } else { accent() };
+            ui.painter().rect_filled(pill_rect, 11.0, fill);
+            ui.painter().rect_stroke(
+                pill_rect,
+                11.0,
+                Stroke::new(1.0, accent()),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                pill_rect.center(),
+                Align2::CENTER_CENTER,
+                format!("↓ Live (+{display_offset})"),
+                FontId::monospace(10.5),
+                fg,
+            );
+            if jump_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Jump back to live terminal output")
+                .clicked()
+            {
+                self.sessions[active]
+                    .term
+                    .scroll_display(alacritty_terminal::grid::Scroll::Bottom);
+                self.sessions[active].scroll_pixels = 0.0;
+            }
+        }
+
         let has_selection = self.sessions[active].sel_anchor.is_some();
+        let selected_text = if has_selection {
+            self.sessions[active].selection_text()
+        } else {
+            String::new()
+        };
+        let smart_target = extract_network_target(&selected_text);
+        let is_logging = self.sessions[active].log_path.is_some();
         let mut menu_copy = false;
+        let mut menu_paste = false;
         let mut menu_select_all = false;
+        let mut menu_copy_scrollback = false;
         let mut menu_clear = false;
+        let mut menu_send_clear = false;
+        let mut menu_toggle_log = false;
+        let mut menu_save_scratch = false;
+        let mut menu_save_cmd = false;
+        let mut menu_ping: Option<String> = None;
+        let mut menu_trace: Option<String> = None;
+        let mut menu_tcp: Option<String> = None;
+        let mut menu_subnet: Option<(String, Option<u32>, bool)> = None;
         resp.context_menu(|ui| {
             if ui
                 .add_enabled(has_selection, egui::Button::new("Copy"))
@@ -3190,8 +4641,16 @@ impl App {
                 menu_copy = true;
                 ui.close();
             }
+            if ui.button("Paste").clicked() {
+                menu_paste = true;
+                ui.close();
+            }
             if ui.button("Select all").clicked() {
                 menu_select_all = true;
+                ui.close();
+            }
+            if ui.button("Copy all scrollback").clicked() {
+                menu_copy_scrollback = true;
                 ui.close();
             }
             if ui
@@ -3201,10 +4660,82 @@ impl App {
                 menu_clear = true;
                 ui.close();
             }
+            if let Some((host, prefix, is_v6)) = &smart_target {
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(format!("Target: {host}"))
+                        .small()
+                        .monospace()
+                        .color(accent()),
+                );
+                if ui.button(format!("Ping {host}")).clicked() {
+                    menu_ping = Some(host.clone());
+                    ui.close();
+                }
+                if ui.button(format!("Traceroute {host}")).clicked() {
+                    menu_trace = Some(host.clone());
+                    ui.close();
+                }
+                if ui.button(format!("TCP Probe {host}")).clicked() {
+                    menu_tcp = Some(host.clone());
+                    ui.close();
+                }
+                if host.parse::<std::net::IpAddr>().is_ok()
+                    && ui.button(format!("Subnet calculator ({host})")).clicked()
+                {
+                    menu_subnet = Some((host.clone(), *prefix, *is_v6));
+                    ui.close();
+                }
+            }
+            if has_selection {
+                ui.separator();
+                if ui.button("Save selection to Scratchpad").clicked() {
+                    menu_save_scratch = true;
+                    ui.close();
+                }
+                if ui.button("Save selection as Command…").clicked() {
+                    menu_save_cmd = true;
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui
+                .button(if is_logging {
+                    "Stop session logging"
+                } else {
+                    "Start session logging"
+                })
+                .clicked()
+            {
+                menu_toggle_log = true;
+                ui.close();
+            }
+            if ui.button("Send Clear (Ctrl+L)").clicked() {
+                menu_send_clear = true;
+                ui.close();
+            }
         });
         if menu_copy {
-            let text = self.sessions[active].selection_text();
-            self.copy_to_clipboard(&ctx, text);
+            self.copy_to_clipboard(&ctx, selected_text.clone());
+        }
+        if menu_paste {
+            if let Some(text) = clipboard_text() {
+                let is_remote = !matches!(self.sessions[active].origin, Origin::Local);
+                if self.ui_settings.confirm_multiline_paste
+                    && is_remote
+                    && is_multiline_paste(&text)
+                {
+                    let line_count = text.lines().count().max(2);
+                    self.paste_confirm = Some(PasteConfirmState {
+                        target_session_idx: active,
+                        text,
+                        line_count,
+                    });
+                } else {
+                    let bytes = paste_bytes(self.sessions[active].term.mode(), text);
+                    self.write_terminal_input(active, &bytes);
+                }
+            }
         }
         if menu_select_all {
             let session = &mut self.sessions[active];
@@ -3218,8 +4749,62 @@ impl App {
             ));
             session.sel_mode = SelMode::Char;
         }
+        if menu_copy_scrollback {
+            let all = self.sessions[active].full_scrollback_text();
+            self.copy_to_clipboard(&ctx, all);
+        }
         if menu_clear {
             self.sessions[active].clear_selection();
+        }
+        if let Some(host) = menu_ping {
+            self.ping_host = host;
+            self.toolbox_tab = net_tools::ToolTab::Ping;
+            self.show_toolbox = true;
+            self.run_ping();
+        }
+        if let Some(host) = menu_trace {
+            self.trace_host = host;
+            self.toolbox_tab = net_tools::ToolTab::Traceroute;
+            self.show_toolbox = true;
+            self.run_trace();
+        }
+        if let Some(host) = menu_tcp {
+            self.tcp_host = host;
+            self.toolbox_tab = net_tools::ToolTab::TcpProbe;
+            self.show_toolbox = true;
+            self.run_tcp_probe();
+        }
+        if let Some((ip, prefix, is_v6)) = menu_subnet {
+            if is_v6 {
+                self.sub6_ip = ip;
+                if let Some(p) = prefix {
+                    self.sub6_prefix = p;
+                }
+                self.toolbox_tab = net_tools::ToolTab::SubnetV6;
+            } else {
+                self.sub_ip = ip;
+                if let Some(p) = prefix {
+                    self.sub_prefix = p;
+                }
+                self.toolbox_tab = net_tools::ToolTab::SubnetV4;
+            }
+            self.show_toolbox = true;
+        }
+        if menu_save_scratch && !selected_text.trim().is_empty() {
+            self.scratch.push(selected_text.trim_end().to_string());
+            save_scratch(&self.scratch);
+            self.show_scratch = true;
+            self.flash = "Saved selection to Scratchpad".into();
+        }
+        if menu_save_cmd && !selected_text.trim().is_empty() {
+            self.open_command_library(None);
+            self.cl_content = selected_text.trim().to_string();
+        }
+        if menu_toggle_log {
+            self.toggle_log_at(active);
+        }
+        if menu_send_clear {
+            self.write_terminal_input(active, &[0x0c]);
         }
 
         if resp.has_focus()
@@ -3227,11 +4812,18 @@ impl App {
             && !self.close_input_blocked
             && !self.close_confirmation.active()
             && self.connect_palette.is_none()
+            && self.command_palette.is_none()
+            && self.template_prompt.is_none()
+            && self.risk_confirm.is_none()
+            && self.paste_confirm.is_none()
         {
             let mut out: Vec<u8> = Vec::new();
+            let mut deferred_paste: Option<String> = None;
             let mut copy = false;
             let mut interrupted = false;
             let mut select_all = false;
+            let is_remote = !matches!(self.sessions[active].origin, Origin::Local);
+            let confirm_paste = self.ui_settings.confirm_multiline_paste && is_remote;
             ctx.input(|i| {
                 for (event_index, event) in i.events.iter().enumerate() {
                     match event {
@@ -3267,6 +4859,8 @@ impl App {
                                 && !modifiers.alt
                             {
                                 out.push(0x16);
+                            } else if confirm_paste && is_multiline_paste(t) {
+                                deferred_paste = Some(t.clone());
                             } else {
                                 out.extend_from_slice(&paste_bytes(
                                     self.sessions[active].term.mode(),
@@ -3391,15 +4985,16 @@ impl App {
                 let text = self.sessions[active].selection_text();
                 self.copy_to_clipboard(&ctx, text);
             }
+            if let Some(text) = deferred_paste {
+                let line_count = text.lines().count().max(2);
+                self.paste_confirm = Some(PasteConfirmState {
+                    target_session_idx: active,
+                    text,
+                    line_count,
+                });
+            }
             if !out.is_empty() {
-                self.sessions[active]
-                    .term
-                    .scroll_display(alacritty_terminal::grid::Scroll::Bottom);
-                self.sessions[active].scroll_pixels = 0.0;
-                if let Err(error) = self.sessions[active].write(&out) {
-                    self.flash = error.to_string();
-                }
-                self.sessions[active].clear_selection();
+                self.write_terminal_input(active, &out);
             }
         }
         ctx.request_repaint_after(Duration::from_secs(1));
@@ -3552,6 +5147,8 @@ impl App {
         self.cl_content.clear();
         self.cl_vendor.clear();
         self.cl_tags.clear();
+        self.cl_execute_mode = "send".into();
+        self.cl_risk_level = "low".into();
         self.cl_msg.clear();
     }
 
@@ -3561,6 +5158,16 @@ impl App {
         self.cl_content = command.content.clone();
         self.cl_vendor = command.vendor_profile.clone().unwrap_or_default();
         self.cl_tags = command.tags.join(", ");
+        self.cl_execute_mode = if command.execute_mode.is_empty() {
+            "send".into()
+        } else {
+            command.execute_mode.clone()
+        };
+        self.cl_risk_level = if command.risk_level.is_empty() {
+            "low".into()
+        } else {
+            command.risk_level.clone()
+        };
         self.cl_msg.clear();
     }
 
@@ -3596,14 +5203,8 @@ impl App {
             name,
             content,
             vendor_profile: (!vendor.is_empty()).then(|| vendor.to_string()),
-            execute_mode: existing
-                .as_ref()
-                .map(|command| command.execute_mode.clone())
-                .unwrap_or_else(|| "insert".into()),
-            risk_level: existing
-                .as_ref()
-                .map(|command| command.risk_level.clone())
-                .unwrap_or_else(|| "low".into()),
+            execute_mode: self.cl_execute_mode.clone(),
+            risk_level: self.cl_risk_level.clone(),
             variables: existing
                 .as_ref()
                 .map(|command| command.variables.clone())
@@ -3617,6 +5218,8 @@ impl App {
                 self.cl_content = command.content.clone();
                 self.cl_vendor = command.vendor_profile.clone().unwrap_or_default();
                 self.cl_tags = command.tags.join(", ");
+                self.cl_execute_mode = command.execute_mode.clone();
+                self.cl_risk_level = command.risk_level.clone();
                 self.cl_msg = format!("Saved {}.", command.name);
                 self.commands = self.db.list_commands().unwrap_or_default();
                 true
@@ -3625,6 +5228,57 @@ impl App {
                 self.cl_msg = format!("Could not save: {error}");
                 false
             }
+        }
+    }
+
+    /// Execute a saved command respecting `{{variables}}`, `risk_level`, and `execute_mode`.
+    fn trigger_saved_command(&mut self, command: &Command) {
+        let vars = command_palette::extract_variables(&command.content);
+        if !vars.is_empty() {
+            let mut values = BTreeMap::new();
+            for v in &vars {
+                values.insert(v.clone(), String::new());
+            }
+            self.template_prompt = Some(TemplatePromptState {
+                command_name: command.name.clone(),
+                template: command.content.clone(),
+                execute_mode: command.execute_mode.clone(),
+                risk_level: command.risk_level.clone(),
+                variables: vars,
+                values,
+                focus_first: true,
+            });
+            return;
+        }
+        self.execute_command_text(
+            &command.name,
+            &command.content,
+            &command.execute_mode,
+            &command.risk_level,
+        );
+    }
+
+    fn execute_command_text(&mut self, name: &str, text: &str, mode: &str, risk: &str) {
+        if risk.eq_ignore_ascii_case("high") && mode != "insert" {
+            self.risk_confirm = Some(RiskConfirmState {
+                command_name: name.to_string(),
+                rendered: text.to_string(),
+                execute_mode: mode.to_string(),
+            });
+            return;
+        }
+        self.dispatch_command_with_mode(text, mode);
+    }
+
+    fn dispatch_command_with_mode(&mut self, text: &str, mode: &str) {
+        if mode == "insert" {
+            let bytes = command_input::normalize(text).into_bytes();
+            if !bytes.is_empty() {
+                self.dispatch_command(&bytes);
+            }
+        } else {
+            self.push_command_history(text.trim());
+            self.send_raw(text);
         }
     }
 
@@ -3679,132 +5333,196 @@ impl App {
             .collect();
         egui::Window::new("Command library")
             .open(&mut open)
+            .collapsible(false)
             .resizable(true)
-            .default_width(620.0)
+            .default_width(640.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("Saved commands")
-                            .size(13.0)
-                            .strong()
-                            .color(text_c()),
-                    );
+                    ui.label(egui::RichText::new("Saved commands").strong());
                     ui.add(
                         egui::TextEdit::singleline(&mut self.cl_filter)
                             .hint_text("Search name, command, vendor, or tag…")
-                            .desired_width(260.0),
+                            .desired_width(280.0),
                     );
-                    if ui.button("New").clicked() {
-                        new = true;
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.compact("+ New").clicked() {
+                            new = true;
+                        }
+                    });
                 });
+                ui.add_space(2.0);
                 egui::ScrollArea::vertical()
                     .id_salt("command-library-list")
-                    .max_height(150.0)
+                    .max_height(155.0)
                     .show(ui, |ui| {
                         for command in &list {
                             let selected = self.cl_id.as_deref() == Some(command.id.as_str());
-                            let vendor = command
-                                .vendor_profile
-                                .as_deref()
-                                .map(|vendor| format!("  ·  {vendor}"))
-                                .unwrap_or_default();
-                            let label = format!(
-                                "{}  —  {}{}",
-                                command.name,
-                                truncate_label(&command.content, 48),
-                                vendor
-                            );
-                            if ui.selectable_label(selected, label).clicked() {
-                                load = Some(command.clone());
-                            }
+                            ui.horizontal(|ui| {
+                                risk_badge(ui, &command.risk_level);
+                                let vendor = command
+                                    .vendor_profile
+                                    .as_deref()
+                                    .map(|vendor| format!("  ·  {vendor}"))
+                                    .unwrap_or_default();
+                                let mode_tag = if command.execute_mode == "insert" {
+                                    " [ins]"
+                                } else {
+                                    ""
+                                };
+                                let label = format!(
+                                    "{}{}  —  {}{}",
+                                    command.name,
+                                    mode_tag,
+                                    truncate_label(&command.content, 44),
+                                    vendor
+                                );
+                                if ui.selectable_label(selected, label).clicked() {
+                                    load = Some(command.clone());
+                                }
+                            });
                         }
                         if list.is_empty() {
-                            ui.label(
-                                egui::RichText::new("No matching commands")
-                                    .small()
-                                    .color(muted()),
+                            empty_state(
+                                ui,
+                                "No matching commands",
+                                "Create reusable commands or templates with {{variable}}.",
                             );
                         }
                     });
                 ui.separator();
-                ui.horizontal(|ui| {
+                form_grid("cmd-lib-form", ui, |ui| {
                     ui.label("Name");
-                    ui.add(egui::TextEdit::singleline(&mut self.cl_name).desired_width(260.0));
-                    ui.label("Vendor");
-                    egui::ComboBox::from_id_salt("cl-vendor")
-                        .selected_text(if self.cl_vendor.is_empty() {
-                            "No vendor"
-                        } else {
-                            &self.cl_vendor
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.cl_vendor, String::new(), "No vendor");
-                            for vendor in VENDORS {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.cl_name).desired_width(240.0));
+                        ui.label("Vendor");
+                        egui::ComboBox::from_id_salt("cl-vendor")
+                            .selected_text(if self.cl_vendor.is_empty() {
+                                "No vendor"
+                            } else {
+                                &self.cl_vendor
+                            })
+                            .width(140.0)
+                            .show_ui(ui, |ui| {
                                 ui.selectable_value(
                                     &mut self.cl_vendor,
-                                    vendor.label.to_string(),
-                                    vendor.label,
+                                    String::new(),
+                                    "No vendor",
                                 );
-                            }
-                        });
+                                for vendor in VENDORS {
+                                    ui.selectable_value(
+                                        &mut self.cl_vendor,
+                                        vendor.label.to_string(),
+                                        vendor.label,
+                                    );
+                                }
+                            });
+                    });
+                    ui.end_row();
+
+                    ui.label("Behavior");
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("cl-mode")
+                            .selected_text(if self.cl_execute_mode == "insert" {
+                                "Insert (no Enter)"
+                            } else {
+                                "Send (execute)"
+                            })
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.cl_execute_mode,
+                                    "send".into(),
+                                    "Send (execute)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.cl_execute_mode,
+                                    "insert".into(),
+                                    "Insert (no Enter)",
+                                );
+                            });
+                        ui.label("Risk");
+                        egui::ComboBox::from_id_salt("cl-risk")
+                            .selected_text(self.cl_risk_level.to_uppercase())
+                            .width(96.0)
+                            .show_ui(ui, |ui| {
+                                for r in ["low", "medium", "high"] {
+                                    ui.selectable_value(
+                                        &mut self.cl_risk_level,
+                                        r.into(),
+                                        r.to_uppercase(),
+                                    );
+                                }
+                            });
+                        risk_badge(ui, &self.cl_risk_level);
+                    });
+                    ui.end_row();
+
+                    ui.label("Tags");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.cl_tags)
+                            .hint_text("comma-separated, e.g. bgp, diagnostic")
+                            .desired_width(340.0),
+                    );
+                    ui.end_row();
                 });
+                ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     ui.label("Command");
                     ui.label(
-                        egui::RichText::new("sent to the active session or broadcast targets")
-                            .small()
-                            .color(muted()),
+                        egui::RichText::new(
+                            "supports {{variable}} prompts; high-risk asks confirmation",
+                        )
+                        .small()
+                        .color(muted()),
                     );
                 });
                 ui.add(
                     egui::TextEdit::multiline(&mut self.cl_content)
                         .desired_rows(3)
                         .desired_width(f32::INFINITY)
-                        .font(FontId::monospace(12.0)),
+                        .font(FontId::monospace(12.5)),
                 );
-                ui.horizontal(|ui| {
-                    ui.label("Tags");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.cl_tags)
-                            .hint_text("comma-separated")
-                            .desired_width(260.0),
-                    );
-                });
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !self.cl_name.trim().is_empty() && !self.cl_content.trim().is_empty(),
-                            egui::Button::new("Save"),
-                        )
-                        .clicked()
-                    {
-                        save = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.cl_content.trim().is_empty(),
-                            egui::Button::new("Send"),
-                        )
-                        .on_hover_text("Send this command to the active session")
-                        .clicked()
-                    {
-                        send = true;
-                    }
-                    if ui
-                        .add_enabled(self.cl_id.is_some(), egui::Button::new("Delete"))
-                        .clicked()
-                    {
-                        delete = true;
-                    }
-                    if ui.button("Clear").clicked() {
-                        new = true;
-                    }
-                });
                 if !self.cl_msg.is_empty() {
                     ui.label(egui::RichText::new(&self.cl_msg).small().color(muted()));
                 }
+                dialog_footer(
+                    ui,
+                    |ui| {
+                        if ui
+                            .add_enabled(self.cl_id.is_some(), danger_ghost_button("Delete"))
+                            .clicked()
+                        {
+                            delete = true;
+                        }
+                        if ui.compact("Clear").clicked() {
+                            new = true;
+                        }
+                    },
+                    |ui| {
+                        let cta = if self.cl_execute_mode == "insert" {
+                            "Insert"
+                        } else {
+                            "Send"
+                        };
+                        if ui
+                            .add_enabled(!self.cl_content.trim().is_empty(), primary_button(cta))
+                            .on_hover_text("Dispatch to active session or broadcast targets")
+                            .clicked()
+                        {
+                            send = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.cl_name.trim().is_empty()
+                                    && !self.cl_content.trim().is_empty(),
+                                egui::Button::new("Save"),
+                            )
+                            .clicked()
+                        {
+                            save = true;
+                        }
+                    },
+                );
             });
         if new {
             self.clear_command_editor();
@@ -3816,8 +5534,24 @@ impl App {
             self.save_command_editor();
         }
         if send {
-            let content = self.cl_content.clone();
-            self.send_raw(&content);
+            let synthetic = Command {
+                id: self.cl_id.clone().unwrap_or_default(),
+                group_id: None,
+                name: if self.cl_name.trim().is_empty() {
+                    "Command".into()
+                } else {
+                    self.cl_name.clone()
+                },
+                content: self.cl_content.clone(),
+                vendor_profile: None,
+                execute_mode: self.cl_execute_mode.clone(),
+                risk_level: self.cl_risk_level.clone(),
+                variables: serde_json::json!({}),
+                tags: vec![],
+                created_at: String::new(),
+                updated_at: String::new(),
+            };
+            self.trigger_saved_command(&synthetic);
             self.cl_msg = self.flash.clone();
         }
         if delete {
@@ -3921,20 +5655,41 @@ impl App {
     }
 
     fn sidebar_shows_tree(&self) -> bool {
-        self.dev_filter.trim().is_empty()
+        self.sidebar_tab == SidebarTab::All
+            && self.protocol_filter == ProtocolFilter::All
+            && self.dev_filter.trim().is_empty()
             && (!self.device_indices.is_empty() || !self.folders.is_empty())
     }
 
     fn refilter_devices(&mut self) {
         let needle = self.dev_filter.trim().to_lowercase();
+        let proto = self.protocol_filter;
+        let fav_only = self.sidebar_tab == SidebarTab::Favorites;
         self.device_indices = self
             .devices
             .iter()
             .enumerate()
             .filter(|(_, s)| {
+                if fav_only && !s.is_favorite {
+                    return false;
+                }
+                let proto_ok = match proto {
+                    ProtocolFilter::All => true,
+                    ProtocolFilter::Ssh => s.protocol == "ssh" || s.protocol.is_empty(),
+                    ProtocolFilter::Telnet => s.protocol == "telnet",
+                    ProtocolFilter::Serial => s.protocol == "serial",
+                };
+                if !proto_ok {
+                    return false;
+                }
                 needle.is_empty()
                     || s.name.to_lowercase().contains(&needle)
                     || s.host.to_lowercase().contains(&needle)
+                    || s.username
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_lowercase()
+                        .contains(&needle)
                     || s.tags
                         .iter()
                         .any(|tag| tag.to_lowercase().contains(&needle))
@@ -3942,6 +5697,815 @@ impl App {
             .map(|(index, _)| index)
             .collect();
         self.applied_filter.clone_from(&self.dev_filter);
+    }
+
+    fn refresh_recent(&mut self) {
+        self.recent_connections = self.db.list_recent().unwrap_or_default();
+    }
+
+    fn toggle_favorite(&mut self, index: usize) {
+        let Some(dev) = self.devices.get(index).cloned() else {
+            return;
+        };
+        let next_fav = !dev.is_favorite;
+        let input = SavedSessionInput {
+            id: Some(dev.id),
+            folder_id: dev.folder_id,
+            name: dev.name.clone(),
+            host: dev.host,
+            port: dev.port,
+            protocol: dev.protocol,
+            username: dev.username,
+            ssh_alias: dev.ssh_alias,
+            identity_file: dev.identity_file,
+            proxy_jump: dev.proxy_jump,
+            tags: dev.tags,
+            description: dev.description,
+            notes: dev.notes,
+            settings_override: dev.settings_override,
+            credential_ref: dev.credential_ref,
+            is_favorite: next_fav,
+            sort_order: Some(dev.sort_order),
+        };
+        if self.db.upsert_session(&input).is_ok() {
+            self.refresh_devices();
+            self.flash = if next_fav {
+                format!("Pinned {} to favorites", dev.name)
+            } else {
+                format!("Removed {} from favorites", dev.name)
+            };
+        }
+    }
+
+    fn toggle_active_log(&mut self) {
+        let Some(sess) = self.sessions.get_mut(self.active) else {
+            return;
+        };
+        let was_logging = sess.log_path.is_some();
+        let prev_id = sess.log_id.take();
+        let prev_path = sess.log_path.clone();
+        let title = sess.title.clone();
+        let saved_id = sess.saved_id.clone();
+        sess.toggle_log();
+        if was_logging {
+            if let Some(id) = prev_id {
+                let bytes = prev_path
+                    .as_deref()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map(|m| m.len() as i64)
+                    .unwrap_or(0);
+                let _ = self.db.record_log_end(&id, bytes);
+            }
+            self.flash = format!("Stopped logging {title}");
+        } else if let Some(path) = sess.log_path.clone() {
+            let log_id = format!("log-{}-{}", sess.id, chrono_like_timestamp());
+            if self
+                .db
+                .record_log_start(&log_id, saved_id.as_deref(), Some(&title), &path)
+                .is_ok()
+            {
+                sess.log_id = Some(log_id);
+            }
+            self.flash = format!("Logging → {path}");
+        }
+    }
+
+    fn refresh_logs(&mut self) {
+        self.logs_viewer.entries = self.db.list_logs().unwrap_or_default();
+        // Also include any log files on disk in data_dir()/logs not yet indexed.
+        let dir = data_dir().join("logs");
+        if let Ok(read_dir) = std::fs::read_dir(&dir) {
+            let known: HashSet<String> = self
+                .logs_viewer
+                .entries
+                .iter()
+                .map(|e| e.file_path.clone())
+                .collect();
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("log") {
+                    continue;
+                }
+                let path_str = path.to_string_lossy().into_owned();
+                if !known.contains(&path_str) {
+                    let size = entry.metadata().map(|m| m.len() as i64).unwrap_or(0);
+                    let label = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string);
+                    self.logs_viewer.entries.push(LogEntry {
+                        id: path_str.clone(),
+                        session_id: None,
+                        label,
+                        file_path: path_str,
+                        started_at: String::new(),
+                        ended_at: None,
+                        size_bytes: size,
+                    });
+                }
+            }
+        }
+    }
+
+    fn export_devices_csv(&mut self) {
+        let dir = data_dir().join("exports");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("opsterm-devices-{}.csv", chrono_like_timestamp()));
+        let mut out = String::from(
+            "name,host,port,protocol,username,credential,tags,proxy_jump,identity_file\n",
+        );
+        for d in &self.devices {
+            let clean = |s: &str| s.replace([',', '\n', '\r'], " ");
+            out.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{}\n",
+                clean(&d.name),
+                clean(&d.host),
+                d.port,
+                clean(&d.protocol),
+                clean(d.username.as_deref().unwrap_or("")),
+                clean(d.credential_ref.as_deref().unwrap_or("")),
+                clean(&d.tags.join(" ")),
+                clean(d.proxy_jump.as_deref().unwrap_or("")),
+                clean(d.identity_file.as_deref().unwrap_or("")),
+            ));
+        }
+        match std::fs::write(&path, out) {
+            Ok(()) => {
+                self.flash = format!(
+                    "Exported {} devices → {}",
+                    self.devices.len(),
+                    path.display()
+                )
+            }
+            Err(e) => self.flash = format!("CSV export failed: {e}"),
+        }
+    }
+
+    fn run_restore_backup(&mut self) {
+        self.restore_backup.error = None;
+        self.restore_backup.msg = None;
+        let path = self.restore_backup.path.trim().to_string();
+        if path.is_empty() {
+            self.restore_backup.error = Some("Enter path to a .opsterm-backup file.".into());
+            return;
+        }
+        let password = self.restore_backup.password.clone();
+        let document = match std::fs::read_to_string(&path) {
+            Ok(doc) => doc,
+            Err(e) => {
+                self.restore_backup.error = Some(format!("Could not read file: {e}"));
+                return;
+            }
+        };
+        let plaintext = match backup::decrypt(&document, &password) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.restore_backup.error = Some(e.to_string());
+                return;
+            }
+        };
+        let payload: serde_json::Value = match serde_json::from_slice(&plaintext) {
+            Ok(val) => val,
+            Err(e) => {
+                self.restore_backup.error = Some(format!("Invalid backup payload: {e}"));
+                return;
+            }
+        };
+        let mut folders_n = 0usize;
+        let mut devices_n = 0usize;
+        let mut cmds_n = 0usize;
+        let mut rbs_n = 0usize;
+        let mut creds_n = 0usize;
+
+        if let Some(arr) = payload.get("folders").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Ok(folder) = serde_json::from_value::<Folder>(item.clone()) {
+                    let input = FolderInput {
+                        id: Some(folder.id),
+                        parent_id: folder.parent_id,
+                        name: folder.name,
+                        sort_order: Some(folder.sort_order),
+                    };
+                    if self.db.upsert_folder(&input).is_ok() {
+                        folders_n += 1;
+                    }
+                }
+            }
+        }
+        if let Some(arr) = payload.get("devices").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Ok(dev) = serde_json::from_value::<SavedSession>(item.clone()) {
+                    let input = SavedSessionInput {
+                        id: Some(dev.id),
+                        folder_id: dev.folder_id,
+                        name: dev.name,
+                        host: dev.host,
+                        port: dev.port,
+                        protocol: dev.protocol,
+                        username: dev.username,
+                        ssh_alias: dev.ssh_alias,
+                        identity_file: dev.identity_file,
+                        proxy_jump: dev.proxy_jump,
+                        tags: dev.tags,
+                        description: dev.description,
+                        notes: dev.notes,
+                        settings_override: dev.settings_override,
+                        credential_ref: dev.credential_ref,
+                        is_favorite: dev.is_favorite,
+                        sort_order: Some(dev.sort_order),
+                    };
+                    if self.db.upsert_session(&input).is_ok() {
+                        devices_n += 1;
+                    }
+                }
+            }
+        }
+        if let Some(arr) = payload.get("commands").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Ok(cmd) = serde_json::from_value::<Command>(item.clone()) {
+                    let input = CommandInput {
+                        id: Some(cmd.id),
+                        group_id: cmd.group_id,
+                        name: cmd.name,
+                        content: cmd.content,
+                        vendor_profile: cmd.vendor_profile,
+                        execute_mode: cmd.execute_mode,
+                        risk_level: cmd.risk_level,
+                        variables: cmd.variables,
+                        tags: cmd.tags,
+                    };
+                    if self.db.upsert_command(&input).is_ok() {
+                        cmds_n += 1;
+                    }
+                }
+            }
+        }
+        if let Some(arr) = payload.get("runbooks").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Ok(rb) = serde_json::from_value::<Runbook>(item.clone()) {
+                    let input = RunbookInput {
+                        id: Some(rb.id),
+                        name: rb.name,
+                        description: rb.description,
+                        script: rb.script,
+                    };
+                    if self.db.upsert_runbook(&input).is_ok() {
+                        rbs_n += 1;
+                    }
+                }
+            }
+        }
+        if self.restore_backup.import_secrets {
+            if let Some(arr) = payload.get("credentials").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let username = item
+                        .get("username")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let kind = item
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("password");
+                    let tags: Vec<String> = item
+                        .get("tags")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let _ = self
+                        .db
+                        .upsert_credential(name, username.as_deref(), kind, &tags);
+                    if let Some(secret) = item.get("secret").and_then(|v| v.as_str()) {
+                        if let Some(vault) = self.vault.as_mut() {
+                            if vault.set_secret(name, secret).is_ok() {
+                                creds_n += 1;
+                            }
+                        } else if opsterm_core::credential::set(name, secret).is_ok() {
+                            creds_n += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.refresh_folders();
+        self.refresh_devices();
+        self.commands = self.db.list_commands().unwrap_or_default();
+        self.runbooks = self.db.list_runbooks().unwrap_or_default();
+        self.restore_backup.password.clear();
+        let msg = format!(
+            "Restored {devices_n} device(s), {folders_n} folder(s), {cmds_n} command(s), {rbs_n} runbook(s), {creds_n} credential(s)."
+        );
+        self.restore_backup.msg = Some(msg.clone());
+        self.flash = msg;
+    }
+
+    fn run_tcp_probe(&mut self) {
+        let host = self.tcp_host.trim().to_string();
+        if host.is_empty() {
+            self.tcp_out = "Enter a host or IP address.".into();
+            return;
+        }
+        let ports = match net_tools::parse_ports(&self.tcp_ports) {
+            Ok(p) => p,
+            Err(e) => {
+                self.tcp_out = e;
+                return;
+            }
+        };
+        let timeout = self.tcp_timeout_ms;
+        let (tx, rx): (Sender<String>, Receiver<String>) = channel();
+        self.tcp_rx = Some(rx);
+        self.tcp_out = format!("Probing {} port(s) on {host}…", ports.len());
+        std::thread::spawn(move || {
+            let text = net_tools::probe_tcp(&host, &ports, timeout);
+            let _ = tx.send(text);
+        });
+    }
+
+    fn sftp_rename(&mut self, from: &str, to: &str) {
+        self.queue_sftp(remote_files::Action::Rename {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        });
+    }
+
+    fn sftp_upload(&mut self) {
+        let local = self.sftp_upload_path.trim().to_string();
+        if local.is_empty() || self.sftp_pending.is_some() {
+            return;
+        }
+        if !std::path::Path::new(&local).is_file() {
+            self.sftp_msg = format!("Local file not found: {local}");
+            return;
+        }
+        let name = std::path::Path::new(&local)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("upload");
+        let remote = format!("{}/{}", self.sftp_path.trim_end_matches('/'), name);
+        self.queue_sftp(remote_files::Action::Upload { local, remote });
+        if self.sftp_pending.is_some() {
+            self.sftp_upload_path.clear();
+        }
+    }
+
+    fn search_match_lines_for_active(&self) -> Vec<i32> {
+        let Some(sess) = self.sessions.get(self.active) else {
+            return Vec::new();
+        };
+        sess.search_match_lines(&self.search, self.search_case, self.search_regex)
+    }
+
+    fn jump_search_match(&mut self, forward: bool) {
+        let lines = self.search_match_lines_for_active();
+        if lines.is_empty() {
+            self.search_active_line = None;
+            self.search_cursor = 0;
+            return;
+        }
+        if forward {
+            self.search_cursor = (self.search_cursor + 1) % lines.len();
+        } else {
+            self.search_cursor = (self.search_cursor + lines.len() - 1) % lines.len();
+        }
+        let target_line = lines[self.search_cursor];
+        self.search_active_line = Some(target_line);
+        if let Some(sess) = self.sessions.get_mut(self.active) {
+            sess.scroll_to_line(target_line);
+        }
+    }
+
+    fn open_command_palette(&mut self) {
+        self.command_palette = Some(command_palette::CommandPaletteState::open());
+    }
+
+    fn command_palette_entries(&self, query: &str) -> Vec<command_palette::PaletteEntry> {
+        use command_palette::{match_score, PaletteAction, PaletteEntry};
+        let mut all = vec![
+            PaletteEntry {
+                category: "Session",
+                title: "New local shell".into(),
+                detail: "Open a local terminal tab".into(),
+                shortcut: "Ctrl+Shift+T",
+                action: PaletteAction::NewLocal,
+            },
+            PaletteEntry {
+                category: "Session",
+                title: "Connect to device…".into(),
+                detail: "Search devices, SSH, or serial".into(),
+                shortcut: "Ctrl+T",
+                action: PaletteAction::OpenConnectPalette,
+            },
+            PaletteEntry {
+                category: "Session",
+                title: "Manage sessions".into(),
+                detail: "Inspect, duplicate, or close open tabs".into(),
+                shortcut: "Ctrl+Shift+E",
+                action: PaletteAction::OpenSessions,
+            },
+            PaletteEntry {
+                category: "Session",
+                title: "Toggle Live Sync Input (broadcast keystrokes)".into(),
+                detail: "Mirror keystrokes directly to selected tabs".into(),
+                shortcut: "Ctrl+Shift+S",
+                action: PaletteAction::ToggleSyncInput,
+            },
+            PaletteEntry {
+                category: "Session",
+                title: "Reconnect all offline sessions".into(),
+                detail: "Reconnect every disconnected tab".into(),
+                shortcut: "",
+                action: PaletteAction::ReconnectAllOffline,
+            },
+            PaletteEntry {
+                category: "Session",
+                title: "Close all idle / offline tabs".into(),
+                detail: "Keep live remote sessions open".into(),
+                shortcut: "",
+                action: PaletteAction::CloseAllIdle,
+            },
+            PaletteEntry {
+                category: "Session",
+                title: "Toggle session logging".into(),
+                detail: "Start/stop writing terminal output to disk".into(),
+                shortcut: "",
+                action: PaletteAction::ToggleLogging,
+            },
+            PaletteEntry {
+                category: "Session",
+                title: "Export terminal output".into(),
+                detail: "Save active buffer to exports/".into(),
+                shortcut: "",
+                action: PaletteAction::ExportOutput,
+            },
+            PaletteEntry {
+                category: "Inventory",
+                title: "New device".into(),
+                detail: "Add an SSH, Telnet, or Serial device".into(),
+                shortcut: "",
+                action: PaletteAction::NewDevice,
+            },
+            PaletteEntry {
+                category: "Inventory",
+                title: "Export devices CSV".into(),
+                detail: "Write saved inventory to CSV".into(),
+                shortcut: "",
+                action: PaletteAction::ExportCsv,
+            },
+            PaletteEntry {
+                category: "Inventory",
+                title: "Export encrypted backup…".into(),
+                detail: "AES-256-GCM Argon2id backup file".into(),
+                shortcut: "",
+                action: PaletteAction::ExportBackup,
+            },
+            PaletteEntry {
+                category: "Inventory",
+                title: "Restore encrypted backup…".into(),
+                detail: "Decrypt and merge a backup file".into(),
+                shortcut: "",
+                action: PaletteAction::RestoreBackup,
+            },
+            PaletteEntry {
+                category: "Layout",
+                title: "Toggle devices sidebar".into(),
+                detail: "Show or hide left inventory panel".into(),
+                shortcut: "Ctrl+Shift+B",
+                action: PaletteAction::ToggleSidebar,
+            },
+            PaletteEntry {
+                category: "Layout",
+                title: "Toggle vertical split (side-by-side)".into(),
+                detail: "Two panes left / right".into(),
+                shortcut: "",
+                action: PaletteAction::ToggleSplitVertical,
+            },
+            PaletteEntry {
+                category: "Layout",
+                title: "Toggle horizontal split (top / bottom)".into(),
+                detail: "Two panes stacked".into(),
+                shortcut: "",
+                action: PaletteAction::ToggleSplitHorizontal,
+            },
+            PaletteEntry {
+                category: "Layout",
+                title: "Toggle 2×2 grid monitor".into(),
+                detail: "Show up to 4 terminals simultaneously".into(),
+                shortcut: "",
+                action: PaletteAction::ToggleGrid,
+            },
+            PaletteEntry {
+                category: "Layout",
+                title: "Toggle command composer".into(),
+                detail: "Multi-line composer & broadcast panel".into(),
+                shortcut: "Ctrl+Shift+P",
+                action: PaletteAction::ToggleComposer,
+            },
+            PaletteEntry {
+                category: "Layout",
+                title: "Toggle scratchpad".into(),
+                detail: "Right-side quick notes panel".into(),
+                shortcut: "",
+                action: PaletteAction::ToggleScratchpad,
+            },
+            PaletteEntry {
+                category: "Layout",
+                title: "Find in terminal".into(),
+                detail: "Search scrollback with regex/case support".into(),
+                shortcut: "Ctrl+F",
+                action: PaletteAction::ToggleFind,
+            },
+            PaletteEntry {
+                category: "Layout",
+                title: "Toggle keyword highlight".into(),
+                detail: "Colorize errors, BGP, OSPF, status".into(),
+                shortcut: "",
+                action: PaletteAction::ToggleHighlight,
+            },
+            PaletteEntry {
+                category: "Layout",
+                title: "Switch UI density (Compact / Standard)".into(),
+                detail: format!("Current: {}", density().label()),
+                shortcut: "",
+                action: PaletteAction::ToggleDensity,
+            },
+            PaletteEntry {
+                category: "Tools",
+                title: "Network Toolbox · IPv4 Subnet".into(),
+                detail: "CIDR calculator + subnet splitter".into(),
+                shortcut: "",
+                action: PaletteAction::OpenToolbox(net_tools::ToolTab::SubnetV4),
+            },
+            PaletteEntry {
+                category: "Tools",
+                title: "Network Toolbox · IPv6 Subnet".into(),
+                detail: "Expand/compress & /64 count".into(),
+                shortcut: "",
+                action: PaletteAction::OpenToolbox(net_tools::ToolTab::SubnetV6),
+            },
+            PaletteEntry {
+                category: "Tools",
+                title: "Network Toolbox · ISO / IS-IS NET".into(),
+                detail: "Encode/decode IS-IS NET from loopback".into(),
+                shortcut: "",
+                action: PaletteAction::OpenToolbox(net_tools::ToolTab::IsoNet),
+            },
+            PaletteEntry {
+                category: "Tools",
+                title: "Network Toolbox · TCP Port Probe".into(),
+                detail: "Check open TCP ports with latency".into(),
+                shortcut: "",
+                action: PaletteAction::OpenToolbox(net_tools::ToolTab::TcpProbe),
+            },
+            PaletteEntry {
+                category: "Tools",
+                title: "Network Toolbox · Ping / Trace / DNS".into(),
+                detail: "Diagnostics suite".into(),
+                shortcut: "",
+                action: PaletteAction::OpenToolbox(net_tools::ToolTab::Ping),
+            },
+            PaletteEntry {
+                category: "Tools",
+                title: "SFTP File Browser".into(),
+                detail: "Browse, upload, download, rename remote files".into(),
+                shortcut: "",
+                action: PaletteAction::OpenSftp,
+            },
+            PaletteEntry {
+                category: "Tools",
+                title: "SSH Tunnels (L / R / D)".into(),
+                detail: "Manage port forwarding tunnels".into(),
+                shortcut: "",
+                action: PaletteAction::OpenTunnels,
+            },
+            PaletteEntry {
+                category: "Tools",
+                title: "Runbooks (Expect automation)".into(),
+                detail: "Saved multi-step scripts".into(),
+                shortcut: "",
+                action: PaletteAction::OpenRunbooks,
+            },
+            PaletteEntry {
+                category: "Tools",
+                title: "Command Library".into(),
+                detail: "Saved commands, risk badges, {{variables}}".into(),
+                shortcut: "",
+                action: PaletteAction::OpenCommandLibrary,
+            },
+            PaletteEntry {
+                category: "Tools",
+                title: "Session Logs Viewer".into(),
+                detail: "Browse and search captured session logs".into(),
+                shortcut: "",
+                action: PaletteAction::OpenLogsViewer,
+            },
+            PaletteEntry {
+                category: "Tools",
+                title: "Workspaces".into(),
+                detail: "Save & restore multi-device layouts".into(),
+                shortcut: "",
+                action: PaletteAction::OpenWorkspaces,
+            },
+            PaletteEntry {
+                category: "Tools",
+                title: "Credential Vault".into(),
+                detail: "Manage encrypted credentials".into(),
+                shortcut: "",
+                action: PaletteAction::OpenCredentials,
+            },
+            PaletteEntry {
+                category: "Settings",
+                title: "Highlight rules…".into(),
+                detail: "Customize keyword highlight colors".into(),
+                shortcut: "",
+                action: PaletteAction::OpenHighlightRules,
+            },
+            PaletteEntry {
+                category: "Settings",
+                title: "Settings…".into(),
+                detail: "Appearance, terminal, SSH, vault".into(),
+                shortcut: "Ctrl+,",
+                action: PaletteAction::OpenSettings,
+            },
+        ];
+        for (i, name) in THEME_NAMES.iter().enumerate() {
+            all.push(PaletteEntry {
+                category: "Theme",
+                title: format!("Theme: {name}"),
+                detail: if i == self.theme_idx {
+                    "Active theme".into()
+                } else {
+                    "Switch UI theme".into()
+                },
+                shortcut: "",
+                action: PaletteAction::SwitchTheme(i),
+            });
+        }
+        for (i, s) in self.sessions.iter().enumerate() {
+            all.push(PaletteEntry {
+                category: "Tab",
+                title: s.title.clone(),
+                detail: format!("{} · {}", s.origin.protocol(), s.origin.target()),
+                shortcut: "",
+                action: PaletteAction::FocusTab(i),
+            });
+        }
+        for (i, d) in self.devices.iter().enumerate() {
+            all.push(PaletteEntry {
+                category: "Device",
+                title: d.name.clone(),
+                detail: format!("{} · {}", d.protocol.to_uppercase(), d.host),
+                shortcut: "",
+                action: PaletteAction::ConnectDevice(i),
+            });
+        }
+        for (i, c) in self.commands.iter().enumerate() {
+            all.push(PaletteEntry {
+                category: "Command",
+                title: c.name.clone(),
+                detail: truncate_label(&c.content, 56),
+                shortcut: "",
+                action: PaletteAction::RunCommand(i),
+            });
+        }
+        if query.trim().is_empty() {
+            all.truncate(28);
+            return all;
+        }
+        let mut scored: Vec<(i32, PaletteEntry)> = all
+            .into_iter()
+            .filter_map(|entry| {
+                let hay = format!("{} {} {}", entry.category, entry.title, entry.detail);
+                match_score(&hay, query).map(|score| (score, entry))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.into_iter().take(28).map(|(_, e)| e).collect()
+    }
+
+    fn execute_palette_action(&mut self, action: command_palette::PaletteAction) {
+        use command_palette::PaletteAction;
+        match action {
+            PaletteAction::NewLocal => self.new_local(),
+            PaletteAction::OpenConnectPalette => self.open_connect_palette(),
+            PaletteAction::NewDevice => self.editor = Some(EditorState::new()),
+            PaletteAction::ToggleSidebar => {
+                self.show_sidebar = !self.show_sidebar;
+                self.save_ui_settings();
+            }
+            PaletteAction::ToggleSplitVertical => {
+                self.grid = false;
+                if self.split && self.split_dir == SplitDirection::Vertical {
+                    self.split = false;
+                } else {
+                    self.split = true;
+                    self.split_dir = SplitDirection::Vertical;
+                }
+            }
+            PaletteAction::ToggleSplitHorizontal => {
+                self.grid = false;
+                if self.split && self.split_dir == SplitDirection::Horizontal {
+                    self.split = false;
+                } else {
+                    self.split = true;
+                    self.split_dir = SplitDirection::Horizontal;
+                }
+            }
+            PaletteAction::ToggleGrid => {
+                self.split = false;
+                self.grid = !self.grid;
+            }
+            PaletteAction::ToggleComposer => self.composer_open = !self.composer_open,
+            PaletteAction::ToggleScratchpad => self.show_scratch = !self.show_scratch,
+            PaletteAction::ToggleFind => {
+                self.search_open = !self.search_open;
+                self.search_focus = self.search_open;
+            }
+            PaletteAction::ToggleHighlight => {
+                self.highlight = !self.highlight;
+                self.save_ui_settings();
+            }
+            PaletteAction::ToggleLogging => self.toggle_active_log(),
+            PaletteAction::ToggleSyncInput => {
+                self.sync_input = !self.sync_input;
+                self.flash = if self.sync_input {
+                    "Live Sync Input ENABLED — keystrokes mirror to selected sessions".into()
+                } else {
+                    "Live Sync Input disabled".into()
+                };
+            }
+            PaletteAction::ReconnectAllOffline => self.reconnect_all_offline(),
+            PaletteAction::CloseAllIdle => self.close_all_idle(),
+            PaletteAction::OpenToolbox(tab) => {
+                self.show_toolbox = true;
+                self.toolbox_tab = tab;
+            }
+            PaletteAction::OpenSftp => self.show_sftp = true,
+            PaletteAction::OpenTunnels => self.show_tunnels = true,
+            PaletteAction::OpenRunbooks => {
+                self.show_runbooks = true;
+                self.runbooks = self.db.list_runbooks().unwrap_or_default();
+            }
+            PaletteAction::OpenCommandLibrary => self.open_command_library(None),
+            PaletteAction::OpenLogsViewer => {
+                self.logs_viewer.open = true;
+                self.refresh_logs();
+            }
+            PaletteAction::OpenSessions => self.show_sessions = true,
+            PaletteAction::OpenWorkspaces => {
+                self.show_ws = true;
+                self.workspaces = self.db.list_workspaces().unwrap_or_default();
+            }
+            PaletteAction::OpenCredentials => self.show_credentials = true,
+            PaletteAction::OpenSettings => self.show_settings = true,
+            PaletteAction::OpenHighlightRules => self.show_hl = true,
+            PaletteAction::ExportOutput => self.export_output(),
+            PaletteAction::ExportCsv => self.export_devices_csv(),
+            PaletteAction::ExportBackup => {
+                self.export_open = true;
+                self.export_error = None;
+                self.export_msg = None;
+                self.export_password.clear();
+                self.export_confirm.clear();
+            }
+            PaletteAction::RestoreBackup => {
+                self.restore_backup.open = true;
+                self.restore_backup.error = None;
+                self.restore_backup.msg = None;
+            }
+            PaletteAction::SwitchTheme(idx) => {
+                self.theme_idx = idx;
+                set_theme(theme_for(idx));
+                self.save_ui_settings();
+            }
+            PaletteAction::ToggleDensity => {
+                let next = match self.ui_settings.density {
+                    UiDensity::Compact => UiDensity::Standard,
+                    UiDensity::Standard => UiDensity::Compact,
+                };
+                self.ui_settings.density = next;
+                set_density(next);
+                self.save_ui_settings();
+            }
+            PaletteAction::FocusTab(idx) => self.focus_tab(idx),
+            PaletteAction::ConnectDevice(idx) => {
+                if let Some(device) = self.devices.get(idx).cloned() {
+                    self.open_saved(&device);
+                }
+            }
+            PaletteAction::RunCommand(idx) => {
+                if let Some(command) = self.commands.get(idx).cloned() {
+                    self.trigger_saved_command(&command);
+                }
+            }
+        }
     }
 
     fn ssh_devices(&self) -> Vec<SavedSession> {
@@ -4169,9 +6733,241 @@ impl App {
     }
 
     fn focus_tab(&mut self, index: usize) {
-        if let Some(session) = self.sessions.get(index) {
+        if let Some(session) = self.sessions.get_mut(index) {
+            session.unread_activity = false;
+            let id = session.id;
             self.active = index;
-            self.terminal_focus = Some(session.id);
+            self.terminal_focus = Some(id);
+        }
+    }
+
+    /// Recursively collect all devices inside `folder_id` and its descendants,
+    /// then open each one in a tab (optionally switching straight into Grid view).
+    fn connect_folder(&mut self, folder_id: &str, open_in_grid: bool) {
+        let mut target_folders = HashSet::new();
+        target_folders.insert(folder_id.to_string());
+        loop {
+            let before = target_folders.len();
+            for folder in &self.folders {
+                if folder
+                    .parent_id
+                    .as_ref()
+                    .is_some_and(|pid| target_folders.contains(pid))
+                {
+                    target_folders.insert(folder.id.clone());
+                }
+            }
+            if target_folders.len() == before {
+                break;
+            }
+        }
+        let devices: Vec<SavedSession> = self
+            .devices
+            .iter()
+            .filter(|d| {
+                d.folder_id
+                    .as_ref()
+                    .is_some_and(|fid| target_folders.contains(fid))
+            })
+            .cloned()
+            .collect();
+        let count = devices.len();
+        for device in devices {
+            self.open_saved(&device);
+        }
+        if open_in_grid && self.sessions.len() >= 2 {
+            self.split = false;
+            self.grid = true;
+        }
+        self.flash = if count == 0 {
+            "No devices in that folder".into()
+        } else {
+            format!("Opening {count} device(s) from folder")
+        };
+    }
+
+    fn reconnect_all_offline(&mut self) {
+        let offline: Vec<usize> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.exited && !s.opening)
+            .map(|(i, _)| i)
+            .collect();
+        let count = offline.len();
+        for i in offline {
+            self.reconnect_at(i);
+        }
+        self.flash = if count == 0 {
+            "All sessions are already live".into()
+        } else {
+            format!("Reconnecting {count} offline session(s)")
+        };
+    }
+
+    fn close_all_idle(&mut self) {
+        let mut closed = 0usize;
+        let mut idx = self.sessions.len();
+        while idx > 0 {
+            idx -= 1;
+            if !self.sessions[idx].close_is_risky() {
+                self.close_tab(idx);
+                closed += 1;
+            }
+        }
+        self.flash = if closed == 0 {
+            "No idle tabs to close".into()
+        } else {
+            format!("Closed {closed} idle tab(s)")
+        };
+    }
+
+    fn toggle_log_at(&mut self, index: usize) {
+        let Some(sess) = self.sessions.get_mut(index) else {
+            return;
+        };
+        let was_logging = sess.log_path.is_some();
+        let prev_id = sess.log_id.take();
+        let prev_path = sess.log_path.clone();
+        let title = sess.title.clone();
+        let saved_id = sess.saved_id.clone();
+        sess.toggle_log();
+        if was_logging {
+            if let Some(id) = prev_id {
+                let bytes = prev_path
+                    .as_deref()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map(|m| m.len() as i64)
+                    .unwrap_or(0);
+                let _ = self.db.record_log_end(&id, bytes);
+            }
+            self.flash = format!("Stopped logging {title}");
+        } else if let Some(path) = sess.log_path.clone() {
+            let log_id = format!("log-{}-{}", sess.id, chrono_like_timestamp());
+            if self
+                .db
+                .record_log_start(&log_id, saved_id.as_deref(), Some(&title), &path)
+                .is_ok()
+            {
+                sess.log_id = Some(log_id);
+            }
+            self.flash = format!("Logging → {path}");
+        }
+    }
+
+    fn write_terminal_input(&mut self, active: usize, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.sync_input {
+            let mut sent = 0usize;
+            for (i, sess) in self.sessions.iter_mut().enumerate() {
+                if !sess.exited && !sess.opening && (sess.broadcast_selected || i == active) {
+                    sess.term
+                        .scroll_display(alacritty_terminal::grid::Scroll::Bottom);
+                    sess.scroll_pixels = 0.0;
+                    if sess.write(bytes).is_ok() {
+                        sent += 1;
+                    }
+                    sess.clear_selection();
+                }
+            }
+            if sent == 0 {
+                self.flash = "No live sync targets".into();
+            }
+        } else if let Some(sess) = self.sessions.get_mut(active) {
+            sess.term
+                .scroll_display(alacritty_terminal::grid::Scroll::Bottom);
+            sess.scroll_pixels = 0.0;
+            if let Err(error) = sess.write(bytes) {
+                self.flash = error.to_string();
+            }
+            sess.clear_selection();
+        }
+    }
+
+    fn paste_confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.paste_confirm.take() else {
+            return;
+        };
+        let mut cancel = false;
+        let mut send_now = false;
+        let mut to_composer = false;
+        let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let target_label = if self.sync_input {
+            let n = self
+                .sessions
+                .iter()
+                .filter(|s| s.broadcast_selected && !s.exited && !s.opening)
+                .count();
+            format!("{n} synced session(s)")
+        } else {
+            self.sessions
+                .get(state.target_session_idx)
+                .map(|s| s.title.clone())
+                .unwrap_or_else(|| "terminal".into())
+        };
+        let modal = egui::Modal::new(egui::Id::new("opsterm-paste-confirm"))
+            .frame(modal_frame(ctx))
+            .backdrop_color(Color32::from_black_alpha(150))
+            .show(ctx, |ui| {
+                ui.set_width(470.0);
+                ui.horizontal(|ui| {
+                    pill(ui, &format!("{} LINES", state.line_count), warn());
+                    ui.label(egui::RichText::new("Confirm multi-line paste").strong());
+                });
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Pasting multiple lines directly into {target_label} may execute commands immediately."
+                    ))
+                    .small()
+                    .color(muted()),
+                );
+                ui.add_space(4.0);
+                card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt("paste-preview-scroll")
+                        .max_height(170.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(&state.text)
+                                    .monospace()
+                                    .small()
+                                    .color(text_c()),
+                            );
+                        });
+                });
+                dialog_footer(
+                    ui,
+                    |ui| {
+                        if ui.compact("Edit in Composer").clicked() {
+                            to_composer = true;
+                        }
+                    },
+                    |ui| {
+                        if ui.add(primary_button("Paste to terminal")).clicked() {
+                            send_now = true;
+                        }
+                        if ui.compact("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    },
+                );
+            });
+        if escape || modal.should_close() {
+            cancel = true;
+        }
+        if to_composer {
+            self.command = state.text;
+            self.composer_open = true;
+        } else if send_now {
+            if let Some(sess) = self.sessions.get(state.target_session_idx) {
+                let bytes = paste_bytes(sess.term.mode(), state.text);
+                self.write_terminal_input(state.target_session_idx, &bytes);
+            }
+        } else if !cancel {
+            self.paste_confirm = Some(state);
         }
     }
 
@@ -4693,7 +7489,20 @@ impl App {
             .iter()
             .filter_map(|s| s.saved_id.clone())
             .collect();
-        let layout = serde_json::json!({ "devices": devices });
+        let layout_mode = if self.grid {
+            "grid"
+        } else if self.split && self.split_dir == SplitDirection::Horizontal {
+            "split-h"
+        } else if self.split {
+            "split-v"
+        } else {
+            "single"
+        };
+        let layout = serde_json::json!({
+            "devices": devices,
+            "layoutMode": layout_mode,
+            "splitRatio": self.split_ratio,
+        });
         let input = WorkspaceInput {
             id: None,
             name: self.ws_name.clone(),
@@ -4701,7 +7510,7 @@ impl App {
             layout,
         };
         if self.db.upsert_workspace(&input).is_ok() {
-            self.ws_msg = format!("saved {} device ref(s)", devices.len());
+            self.ws_msg = format!("saved {} device ref(s) ({layout_mode})", devices.len());
             self.workspaces = self.db.list_workspaces().unwrap_or_default();
         }
     }
@@ -4722,6 +7531,31 @@ impl App {
             if let Some(saved) = all.iter().find(|s| s.id == id) {
                 self.open_saved_new(saved);
                 n += 1;
+            }
+        }
+        if let Some(ratio) = layout.get("splitRatio").and_then(|v| v.as_f64()) {
+            self.split_ratio = (ratio as f32).clamp(0.2, 0.8);
+        }
+        if let Some(mode) = layout.get("layoutMode").and_then(|v| v.as_str()) {
+            match mode {
+                "grid" => {
+                    self.split = false;
+                    self.grid = true;
+                }
+                "split-h" => {
+                    self.grid = false;
+                    self.split = true;
+                    self.split_dir = SplitDirection::Horizontal;
+                }
+                "split-v" => {
+                    self.grid = false;
+                    self.split = true;
+                    self.split_dir = SplitDirection::Vertical;
+                }
+                _ => {
+                    self.split = false;
+                    self.grid = false;
+                }
             }
         }
         self.ws_msg = format!("queued {n} session(s) for restore");
@@ -4789,7 +7623,11 @@ impl App {
         let started = Instant::now();
         for _ in 0..count {
             let index = self.pump_cursor % count;
+            let before = self.sessions[index].output_bytes;
             self.sessions[index].pump();
+            if index != self.active && self.sessions[index].output_bytes > before {
+                self.sessions[index].unread_activity = true;
+            }
             self.pump_cursor = (index + 1) % count;
             if started.elapsed() >= Duration::from_millis(4) {
                 break;
@@ -5081,21 +7919,36 @@ impl App {
                 Some(ed.username.clone())
             },
             ssh_alias: original.as_ref().and_then(|s| s.ssh_alias.clone()),
-            identity_file: original.as_ref().and_then(|s| s.identity_file.clone()),
-            proxy_jump: original.as_ref().and_then(|s| s.proxy_jump.clone()),
-            tags: original
-                .as_ref()
-                .map(|s| s.tags.clone())
-                .unwrap_or_default(),
+            identity_file: if ed.identity_file.trim().is_empty() {
+                None
+            } else {
+                Some(ed.identity_file.trim().to_string())
+            },
+            proxy_jump: if ed.proxy_jump.trim().is_empty() {
+                None
+            } else {
+                Some(ed.proxy_jump.trim().to_string())
+            },
+            tags: ed
+                .tags
+                .split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .collect(),
             description: original.as_ref().and_then(|s| s.description.clone()),
-            notes: original.as_ref().and_then(|s| s.notes.clone()),
+            notes: if ed.notes.trim().is_empty() {
+                None
+            } else {
+                Some(ed.notes.clone())
+            },
             settings_override,
             credential_ref: if credential_ref.is_empty() {
                 None
             } else {
                 Some(credential_ref)
             },
-            is_favorite: original.as_ref().is_some_and(|s| s.is_favorite),
+            is_favorite: ed.is_favorite,
             sort_order: original.as_ref().map(|s| s.sort_order),
         };
         match self.db.upsert_session(&input) {
@@ -5671,101 +8524,16 @@ fn trim_heap() {
 #[cfg(not(target_os = "linux"))]
 fn trim_heap() {}
 
-fn apply_style(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = bg();
-    visuals.window_fill = panel();
-    visuals.extreme_bg_color = bg();
-    visuals.faint_bg_color = card();
-    visuals.selection.bg_fill = Color32::from_rgb(0x28, 0x28, 0x28);
-    visuals.selection.stroke = Stroke::new(1.0, text_c());
-    visuals.hyperlink_color = accent();
-    visuals.override_text_color = Some(text_c());
-    visuals.widgets.inactive.bg_fill = card();
-    visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, text_c());
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, border());
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x28, 0x28, 0x28);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x28, 0x28, 0x28);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, accent());
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x60, 0x60, 0x60));
-    visuals.widgets.active.bg_fill = Color32::from_rgb(0x32, 0x32, 0x32);
-    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(0x32, 0x32, 0x32);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.5, accent());
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border());
-    visuals.window_corner_radius = CornerRadius::same(8);
-    let r = CornerRadius::same(6);
-    visuals.widgets.noninteractive.corner_radius = r;
-    visuals.widgets.inactive.corner_radius = r;
-    visuals.widgets.hovered.corner_radius = r;
-    visuals.widgets.active.corner_radius = r;
-    visuals.widgets.open.corner_radius = r;
-    ctx.set_visuals(visuals);
-    ctx.all_styles_mut(|st| {
-        st.spacing.item_spacing = Vec2::new(8.0, 5.0);
-        st.spacing.button_padding = Vec2::new(12.0, 7.0);
-        st.spacing.interact_size.y = 30.0;
-        st.text_styles
-            .insert(egui::TextStyle::Small, FontId::proportional(13.0));
-        st.text_styles
-            .insert(egui::TextStyle::Body, FontId::proportional(15.0));
-        st.text_styles
-            .insert(egui::TextStyle::Button, FontId::proportional(14.5));
-        st.text_styles
-            .insert(egui::TextStyle::Monospace, FontId::monospace(15.0));
-        st.text_styles
-            .insert(egui::TextStyle::Heading, FontId::proportional(20.0));
-    });
-}
-
-fn bar_frame() -> egui::Frame {
-    egui::Frame::NONE
-        .fill(panel())
-        .inner_margin(Margin::symmetric(10, 4))
-        .stroke(Stroke::new(1.0, border()))
-}
-
-/// Primary accent action button. Every call site goes through this helper so
-/// the main actions (Connect, Send) share one look.
-fn primary_button(label: &str) -> egui::Button<'static> {
-    egui::Button::new(egui::RichText::new(label).strong().color(bg())).fill(accent())
-}
-
-/// Dense toolbar button with the same height and radius as standard buttons.
-trait CompactButton {
-    fn compact(&mut self, label: impl Into<egui::WidgetText>) -> egui::Response;
-}
-
-impl CompactButton for egui::Ui {
-    fn compact(&mut self, label: impl Into<egui::WidgetText>) -> egui::Response {
-        self.add(egui::Button::new(label).min_size(egui::Vec2::new(0.0, 26.0)))
-    }
-}
-
-fn panel_frame() -> egui::Frame {
-    egui::Frame::NONE
-        .fill(panel())
-        .inner_margin(Margin::symmetric(10, 8))
-        .stroke(Stroke::new(1.0, border()))
-}
-
-fn card_frame() -> egui::Frame {
-    egui::Frame::NONE
-        .fill(card())
-        .stroke(Stroke::new(1.0, border()))
-        .corner_radius(CornerRadius::same(0))
-        .inner_margin(Margin::symmetric(12, 8))
-}
-
 impl App {
     fn show(&mut self, ui: &mut egui::Ui) {
         self.mark_ui_stage(responsiveness::Stage::Frame);
         if !self.fonts_ready {
             self.install_selected_fonts(ui.ctx());
         }
-        if self.styled_theme != Some(self.theme_idx) {
+        if self.styled_theme != Some(self.theme_idx) || self.styled_density != Some(density()) {
             apply_style(ui.ctx());
             self.styled_theme = Some(self.theme_idx);
+            self.styled_density = Some(density());
         }
         let ctx = ui.ctx().clone();
         self.context = Some(ctx.clone());
@@ -5832,8 +8600,26 @@ impl App {
         if !self.close_input_blocked
             && !self.close_confirmation.active()
             && self.connect_palette.is_none()
+            && self.command_palette.is_none()
+            && self.template_prompt.is_none()
+            && self.risk_confirm.is_none()
+            && self.paste_confirm.is_none()
         {
             let primary_shift = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
+            if ctx.input_mut(|i| i.consume_key(primary_shift, egui::Key::S)) {
+                self.sync_input = !self.sync_input;
+                self.flash = if self.sync_input {
+                    "Live Sync Input ENABLED — keystrokes mirror to selected sessions".into()
+                } else {
+                    "Live Sync Input disabled".into()
+                };
+            }
+            if ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)
+                    || i.consume_key(egui::Modifiers::CTRL, egui::Key::K)
+            }) {
+                self.open_command_palette();
+            }
             if ctx.input_mut(|i| i.consume_key(primary_shift, egui::Key::T)) {
                 self.new_local();
             }
@@ -5931,8 +8717,15 @@ impl App {
             || self.dns_rx.is_some()
             || self.trace_rx.is_some()
             || self.ping_rx.is_some()
+            || self.tcp_rx.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        if let Some(rx) = self.tcp_rx.take() {
+            match rx.try_recv() {
+                Ok(text) => self.tcp_out = text,
+                Err(_) => self.tcp_rx = Some(rx),
+            }
         }
         if let Some(rx) = self.dns_rx.take() {
             match rx.try_recv() {
@@ -5954,40 +8747,47 @@ impl App {
         }
         self.poll_sftp();
 
-        // Top bar: brand + tabs + actions.
-        // macOS-style menu bar.
+        let dm = metrics();
+        // Compact standardized menu bar.
         egui::Panel::top("menubar")
-            .exact_size(46.0)
+            .exact_size(dm.menubar_h)
             .frame(
                 egui::Frame::NONE
                     .fill(panel())
-                    .inner_margin(Margin::symmetric(14, 8))
+                    .inner_margin(Margin::symmetric(10, 4))
                     .stroke(Stroke::new(1.0, border())),
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     let bar_width = ui.available_width();
-                    if bar_width >= 520.0 {
+                    if bar_width >= 500.0 {
                         ui.label(
                             egui::RichText::new("OpsTerm")
-                                .size(17.0)
+                                .size(14.5)
                                 .strong()
                                 .color(text_c()),
                         );
-                        ui.add_space(10.0);
+                        ui.add_space(4.0);
                     }
                     ui.separator();
                     ui.menu_button("File", |ui| {
                         if ui.button("Refresh devices").clicked() {
+                            self.refresh_folders();
                             self.refresh_devices();
+                            self.refresh_recent();
                             ui.close();
                         }
-                        if ui.button("New Device").clicked() {
+                        if ui.button("New Device…").clicked() {
                             self.editor = Some(EditorState::new());
                             ui.close();
                         }
-                        if ui.button("Import devices").clicked() {
+                        ui.separator();
+                        if ui.button("Import devices (CSV)…").clicked() {
                             self.import_open = true;
+                            ui.close();
+                        }
+                        if ui.button("Export devices (CSV)").clicked() {
+                            self.export_devices_csv();
                             ui.close();
                         }
                         if ui.button("Export encrypted backup…").clicked() {
@@ -5998,12 +8798,18 @@ impl App {
                             self.export_confirm.clear();
                             ui.close();
                         }
-                        if ui.button("Workspaces").clicked() {
+                        if ui.button("Restore encrypted backup…").clicked() {
+                            self.restore_backup.open = true;
+                            self.restore_backup.error = None;
+                            self.restore_backup.msg = None;
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Workspaces…").clicked() {
                             self.show_ws = true;
                             self.workspaces = self.db.list_workspaces().unwrap_or_default();
                             ui.close();
                         }
-                        ui.separator();
                         if ui.button("Settings…").clicked() {
                             self.show_settings = true;
                             ui.close();
@@ -6019,8 +8825,29 @@ impl App {
                         {
                             self.save_ui_settings();
                         }
-                        ui.checkbox(&mut self.split, "Split (2 panes)");
-                        ui.checkbox(&mut self.grid, "Grid (2x2)");
+                        let mut split_v = self.split && self.split_dir == SplitDirection::Vertical;
+                        if ui
+                            .checkbox(&mut split_v, "Split vertical (left / right)")
+                            .changed()
+                        {
+                            self.grid = false;
+                            self.split = split_v;
+                            self.split_dir = SplitDirection::Vertical;
+                        }
+                        let mut split_h =
+                            self.split && self.split_dir == SplitDirection::Horizontal;
+                        if ui
+                            .checkbox(&mut split_h, "Split horizontal (top / bottom)")
+                            .changed()
+                        {
+                            self.grid = false;
+                            self.split = split_h;
+                            self.split_dir = SplitDirection::Horizontal;
+                        }
+                        if ui.checkbox(&mut self.grid, "Grid monitor (2×2)").changed() && self.grid
+                        {
+                            self.split = false;
+                        }
                         ui.checkbox(
                             &mut self.composer_open,
                             format!("Command composer ({}+Shift+P)", primary_key_label()),
@@ -6053,6 +8880,19 @@ impl App {
                             self.show_hl = true;
                             ui.close();
                         }
+                        ui.menu_button("UI density", |ui| {
+                            for d in [UiDensity::Compact, UiDensity::Standard] {
+                                if ui
+                                    .selectable_label(self.ui_settings.density == d, d.label())
+                                    .clicked()
+                                {
+                                    self.ui_settings.density = d;
+                                    set_density(d);
+                                    self.save_ui_settings();
+                                    ui.close();
+                                }
+                            }
+                        });
                         ui.separator();
                         ui.horizontal(|ui| {
                             ui.label("Font");
@@ -6081,7 +8921,7 @@ impl App {
                         });
                     });
                     ui.menu_button("Session", |ui| {
-                        if ui.button("Connect…").clicked() {
+                        if ui.button("Connect… (Ctrl+T)").clicked() {
                             self.open_connect_palette();
                             ui.close();
                         }
@@ -6091,6 +8931,19 @@ impl App {
                         }
                         if ui.button("Reconnect").clicked() {
                             self.reconnect_active();
+                            ui.close();
+                        }
+                        if ui.button("Reconnect all offline").clicked() {
+                            self.reconnect_all_offline();
+                            ui.close();
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.sync_input,
+                                format!("Live Sync Input ({}+Shift+S)", primary_key_label()),
+                            )
+                            .changed()
+                        {
                             ui.close();
                         }
                         let log_on = self
@@ -6106,9 +8959,7 @@ impl App {
                             })
                             .clicked()
                         {
-                            if let Some(s) = self.sessions.get_mut(self.active) {
-                                s.toggle_log();
-                            }
+                            self.toggle_active_log();
                             ui.close();
                         }
                         if ui.button("Export output…").clicked() {
@@ -6118,6 +8969,51 @@ impl App {
                         ui.separator();
                         if ui.button("Manage sessions…").clicked() {
                             self.show_sessions = true;
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button("Tools", |ui| {
+                        if ui.button("Command Palette… (Ctrl+K)").clicked() {
+                            self.open_command_palette();
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui
+                            .button("Network Toolbox (IPv4/IPv6/ISO/TCP/Ping)…")
+                            .clicked()
+                        {
+                            self.show_toolbox = true;
+                            ui.close();
+                        }
+                        if ui.button("SFTP browser…").clicked() {
+                            self.show_sftp = true;
+                            ui.close();
+                        }
+                        if ui.button("SSH tunnels…").clicked() {
+                            self.show_tunnels = true;
+                            ui.close();
+                        }
+                        if ui.button("Runbooks…").clicked() {
+                            self.show_runbooks = true;
+                            self.runbooks = self.db.list_runbooks().unwrap_or_default();
+                            ui.close();
+                        }
+                        if ui.button("Command library…").clicked() {
+                            self.open_command_library(None);
+                            ui.close();
+                        }
+                        if ui.button("Session logs viewer…").clicked() {
+                            self.logs_viewer.open = true;
+                            self.refresh_logs();
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Credentials vault…").clicked() {
+                            self.show_credentials = true;
+                            ui.close();
+                        }
+                        if self.vault.is_some() && ui.button("Lock vault").clicked() {
+                            self.lock_vault();
                             ui.close();
                         }
                     });
@@ -6132,64 +9028,30 @@ impl App {
                             ui.close();
                         }
                     });
-                    ui.menu_button("Tools", |ui| {
-                        if ui.button("SFTP browser").clicked() {
-                            self.show_sftp = true;
-                            ui.close();
-                        }
-                        if ui.button("Tunnels").clicked() {
-                            self.show_tunnels = true;
-                            ui.close();
-                        }
-                        if ui.button("Runbooks").clicked() {
-                            self.show_runbooks = true;
-                            self.runbooks = self.db.list_runbooks().unwrap_or_default();
-                            ui.close();
-                        }
-                        if ui.button("Command library").clicked() {
-                            self.open_command_library(None);
-                            ui.close();
-                        }
-                        if ui.button("Subnet calculator").clicked() {
-                            self.show_subnet = true;
-                            ui.close();
-                        }
-                        if ui.button("Ping").clicked() {
-                            self.show_ping = true;
-                            ui.close();
-                        }
-                        if ui.button("Traceroute").clicked() {
-                            self.show_trace = true;
-                            ui.close();
-                        }
-                        if ui.button("DNS lookup").clicked() {
-                            self.show_dns = true;
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Credentials…").clicked() {
-                            self.show_credentials = true;
-                            ui.close();
-                        }
-                        if self.vault.is_some() && ui.button("Lock vault").clicked() {
-                            self.lock_vault();
-                            ui.close();
-                        }
-                    });
-                    if bar_width >= 680.0 {
+                    if bar_width >= 600.0 {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .compact("⌘K")
+                                .on_hover_text(format!(
+                                    "Command Palette ({}+K)",
+                                    primary_key_label()
+                                ))
+                                .clicked()
+                            {
+                                self.open_command_palette();
+                            }
                             let connect = ui
                                 .add_enabled(
                                     !self.quick.trim().is_empty(),
                                     primary_button("Connect"),
                                 )
                                 .clicked();
-                            let width = ui.available_width().clamp(100.0, 340.0);
+                            let width = ui.available_width().clamp(90.0, 280.0);
                             let q = ui.add_sized(
-                                [width, 30.0],
+                                [width, dm.compact_btn_h],
                                 egui::TextEdit::singleline(&mut self.quick)
                                     .id(egui::Id::new("quick-connect"))
-                                    .hint_text("user@host  ·  Quick connect"),
+                                    .hint_text("user@host · Quick connect"),
                             );
                             if connect
                                 || (q.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
@@ -6202,7 +9064,7 @@ impl App {
             });
 
         egui::Panel::top("tabbar")
-            .exact_size(42.0)
+            .exact_size(dm.tabbar_h)
             .frame(bar_frame())
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
@@ -6211,16 +9073,19 @@ impl App {
                     let mut duplicate_tab = None;
                     let mut close_others = None;
                     let mut close_right = None;
+                    let mut set_tab_color: Option<(u64, TabColor)> = None;
+                    let mut toggle_tab_bcast: Option<u64> = None;
                     let bar_width = ui.available_width();
-                    let compact = bar_width < 560.0;
-                    let reserve = if compact { 46.0 } else { 116.0 };
-                    let tab_min = if compact { 88.0 } else { 112.0 };
+                    let compact = bar_width < 540.0;
+                    let reserve = if compact { 40.0 } else { 96.0 };
+                    let tab_min = if compact { 82.0 } else { 104.0 };
                     egui::ScrollArea::horizontal()
                         .id_salt("session-tabs")
                         .max_width((bar_width - reserve).max(60.0))
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
                                 let mut rename_request = None;
                                 let mut animating = false;
                                 for i in 0..self.sessions.len() {
@@ -6228,21 +9093,32 @@ impl App {
                                     let id = self.sessions[i].id;
                                     let title = self.sessions[i].title.clone();
                                     let glyph = self.sessions[i].origin.glyph();
+                                    let tab_accent = self.sessions[i].tab_color;
+                                    let unread = self.sessions[i].unread_activity && !selected;
+                                    let in_bcast = self.sessions[i].broadcast_selected;
                                     let status = if self.sessions[i].opening {
                                         "◌"
                                     } else if self.sessions[i].exited {
                                         "○"
                                     } else if self.sessions[i].log_path.is_some() {
                                         "●"
+                                    } else if unread {
+                                        "•"
                                     } else {
                                         ""
                                     };
                                     let label = if status.is_empty() {
-                                        format!("{glyph}  {}", truncate_label(&title, 26))
+                                        format!("{glyph} {}", truncate_label(&title, 24))
                                     } else {
-                                        format!("{status} {glyph}  {}", truncate_label(&title, 26))
+                                        format!("{status} {glyph} {}", truncate_label(&title, 24))
                                     };
-                                    let color = if selected { text_c() } else { muted() };
+                                    let color = if selected {
+                                        text_c()
+                                    } else if unread {
+                                        accent()
+                                    } else {
+                                        muted()
+                                    };
                                     let font = egui::TextStyle::Button.resolve(ui.style());
                                     let text_width = ui.fonts_mut(|fonts| {
                                         fonts.layout_no_wrap(label.clone(), font, color).size().x
@@ -6252,7 +9128,7 @@ impl App {
                                         .max(tab_min);
                                     let target = ui
                                         .allocate_exact_size(
-                                            Vec2::new(button_width, 28.0),
+                                            Vec2::new(button_width, dm.tab_h),
                                             egui::Sense::hover(),
                                         )
                                         .0;
@@ -6281,22 +9157,31 @@ impl App {
                                                 )
                                                 .wrap_mode(egui::TextWrapMode::Extend)
                                                 .sense(egui::Sense::click_and_drag())
-                                                .corner_radius(3)
-                                                .min_size(Vec2::new(button_width, 28.0)),
+                                                .corner_radius(4)
+                                                .min_size(Vec2::new(button_width, dm.tab_h)),
                                             )
                                         })
                                         .inner
                                         .on_hover_text(title.clone());
+                                    if let Some(custom_color) = tab_accent.color() {
+                                        ui.painter().hline(
+                                            shifted.x_range(),
+                                            shifted.top() + 1.0,
+                                            Stroke::new(2.5, custom_color),
+                                        );
+                                    }
                                     if selected {
+                                        let underline = tab_accent.color().unwrap_or_else(accent);
                                         ui.painter().hline(
                                             shifted.x_range(),
                                             shifted.bottom() - 1.0,
-                                            Stroke::new(2.0, accent()),
+                                            Stroke::new(2.0, underline),
                                         );
                                     }
                                     response.dnd_set_drag_payload(id);
                                     if response.clicked() {
                                         self.active = i;
+                                        self.sessions[i].unread_activity = false;
                                         self.terminal_focus = Some(id);
                                     }
                                     if response.double_clicked() {
@@ -6314,6 +9199,25 @@ impl App {
                                             duplicate_tab = Some(id);
                                             ui.close();
                                         }
+                                        let mut b = in_bcast;
+                                        if ui
+                                            .checkbox(&mut b, "Include in Sync / Broadcast")
+                                            .changed()
+                                        {
+                                            toggle_tab_bcast = Some(id);
+                                            ui.close();
+                                        }
+                                        ui.menu_button("Tab color", |ui| {
+                                            for (tc, lbl) in TabColor::ALL {
+                                                if ui
+                                                    .selectable_label(tab_accent == tc, lbl)
+                                                    .clicked()
+                                                {
+                                                    set_tab_color = Some((id, tc));
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
                                         ui.separator();
                                         if ui.button("Close tab").clicked() {
                                             remove = Some(id);
@@ -6335,7 +9239,7 @@ impl App {
                                     }
                                     let close_target = ui
                                         .allocate_exact_size(
-                                            Vec2::splat(20.0),
+                                            Vec2::splat(18.0),
                                             egui::Sense::hover(),
                                         )
                                         .0;
@@ -6350,19 +9254,15 @@ impl App {
                                         ui.painter().rect_filled(
                                             close_rect,
                                             3.0,
-                                            Color32::from_rgb(0x4A, 0x1E, 0x24),
+                                            tint(danger(), 45),
                                         );
                                     }
                                     ui.painter().text(
                                         close_rect.center(),
                                         Align2::CENTER_CENTER,
                                         "×",
-                                        FontId::proportional(15.0),
-                                        if close_hovered {
-                                            Color32::from_rgb(0xFF, 0x6B, 0x7A)
-                                        } else {
-                                            muted()
-                                        },
+                                        FontId::proportional(13.5),
+                                        if close_hovered { danger() } else { muted() },
                                     );
                                     if close_response
                                         .on_hover_text(format!("Close {title}"))
@@ -6415,6 +9315,16 @@ impl App {
                             self.close_other_tabs(i);
                         }
                     }
+                    if let Some((id, tc)) = set_tab_color {
+                        if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == id) {
+                            sess.tab_color = tc;
+                        }
+                    }
+                    if let Some(id) = toggle_tab_bcast {
+                        if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == id) {
+                            sess.broadcast_selected = !sess.broadcast_selected;
+                        }
+                    }
                     if let Some(id) = close_right {
                         if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
                             self.close_tabs_to_right(i);
@@ -6445,7 +9355,48 @@ impl App {
                 });
             });
 
-        // Command library bar: filterable chips instead of one long clipped row.
+        // Live Keystroke Sync Input safety banner.
+        if self.sync_input {
+            let synced_count = self
+                .sessions
+                .iter()
+                .enumerate()
+                .filter(|(i, s)| {
+                    !s.exited && !s.opening && (s.broadcast_selected || *i == self.active)
+                })
+                .count();
+            egui::Panel::top("sync_banner")
+                .exact_size(26.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(tint(warn(), 36))
+                        .stroke(Stroke::new(1.0, tint(warn(), 140)))
+                        .inner_margin(Margin::symmetric(10, 2)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        pill(ui, "SYNC LIVE", warn());
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Keystrokes mirror to {synced_count} live session(s)"
+                            ))
+                            .small()
+                            .strong()
+                            .color(warn()),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(danger_ghost_button("Stop Sync")).clicked() {
+                                self.sync_input = false;
+                            }
+                            if ui.compact("Targets…").clicked() {
+                                self.show_targets = true;
+                            }
+                        });
+                    });
+                });
+        }
+
+        // Compact single-row Command Library chip bar.
         if self.composer_open && !self.commands.is_empty() {
             let needle = self.command_bar_filter.trim().to_lowercase();
             let visible: Vec<Command> = self
@@ -6468,157 +9419,253 @@ impl App {
                 })
                 .cloned()
                 .collect();
-            let mut send = None;
+            let mut trigger_cmd: Option<Command> = None;
             let mut manage = false;
             egui::Panel::top("buttons")
-                .exact_size(70.0)
+                .exact_size(dm.commandbar_h)
                 .frame(bar_frame())
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("Commands")
-                                .size(12.0)
-                                .strong()
-                                .color(muted()),
-                        );
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         ui.add(
                             egui::TextEdit::singleline(&mut self.command_bar_filter)
-                                .hint_text("Filter commands…")
-                                .desired_width(170.0),
+                                .hint_text("Filter cmds…")
+                                .desired_width(120.0),
                         );
                         if ui
-                            .compact("Manage…")
+                            .compact("Manage")
                             .on_hover_text("Add, edit, or delete commands")
                             .clicked()
                         {
                             manage = true;
                         }
-                        if visible.is_empty() {
-                            ui.label(
-                                egui::RichText::new("No matching commands")
-                                    .small()
-                                    .color(muted()),
-                            );
-                        }
-                    });
-                    egui::ScrollArea::horizontal()
-                        .id_salt("command-buttons")
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.horizontal_centered(|ui| {
-                                for command in &visible {
-                                    let response =
-                                        ui.add(
-                                            egui::Button::new(
-                                                egui::RichText::new(truncate_label(
-                                                    &command.name,
-                                                    34,
-                                                ))
-                                                .size(12.0),
-                                            )
-                                            .corner_radius(9)
-                                            .min_size(Vec2::new(0.0, 24.0)),
-                                        )
-                                        .on_hover_text(
-                                            format!("{}\n{}", command.name, command.content),
+                        ui.separator();
+                        egui::ScrollArea::horizontal()
+                            .id_salt("command-buttons")
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.horizontal_centered(|ui| {
+                                    if visible.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new("No matching commands")
+                                                .small()
+                                                .color(muted()),
                                         );
-                                    if response.clicked() {
-                                        send = Some(command.content.clone());
                                     }
-                                }
+                                    for command in &visible {
+                                        let prefix = match command.risk_level.as_str() {
+                                            "high" => "▲ ",
+                                            "medium" => "• ",
+                                            _ => "",
+                                        };
+                                        let color = match command.risk_level.as_str() {
+                                            "high" => danger(),
+                                            "medium" => warn(),
+                                            _ => text_c(),
+                                        };
+                                        let response = ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(format!(
+                                                        "{prefix}{}",
+                                                        truncate_label(&command.name, 28)
+                                                    ))
+                                                    .size(11.5)
+                                                    .color(color),
+                                                )
+                                                .corner_radius(4)
+                                                .min_size(Vec2::new(0.0, 21.0)),
+                                            )
+                                            .on_hover_text(format!(
+                                                "{} [{} · {}]\n{}",
+                                                command.name,
+                                                command.execute_mode,
+                                                command.risk_level,
+                                                command.content
+                                            ));
+                                        if response.clicked() {
+                                            trigger_cmd = Some(command.clone());
+                                        }
+                                    }
+                                });
                             });
-                        });
+                    });
                 });
             if manage {
                 self.open_command_library(None);
             }
-            if let Some(content) = send {
-                self.send_raw(&content);
+            if let Some(cmd) = trigger_cmd {
+                self.trigger_saved_command(&cmd);
             }
         }
 
+        // Compact interactive Status Bar.
+        let active_tunnels = self.tunnels.list().iter().filter(|t| t.running).count();
+        let active_logging = self
+            .sessions
+            .get(self.active)
+            .is_some_and(|s| s.log_path.is_some());
         egui::Panel::bottom("status")
-            .exact_size(36.0)
+            .exact_size(dm.statusbar_h)
             .frame(
                 egui::Frame::NONE
                     .fill(panel())
-                    .inner_margin(Margin::symmetric(12, 3))
+                    .inner_margin(Margin::symmetric(8, 2))
                     .stroke(Stroke::new(1.0, border())),
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     let bar_width = ui.available_width();
-                    let compact = bar_width < 620.0;
+                    let compact = bar_width < 680.0;
                     let tiny = bar_width < 480.0;
-                    if compact {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                    }
+                    ui.spacing_mut().item_spacing.x = if compact { 4.0 } else { 6.0 };
                     if let Some(session) = self.sessions.get(self.active) {
-                        let state = if session.opening {
-                            "Connecting"
+                        let (state, state_color) = if session.opening {
+                            ("Connecting", accent())
                         } else if session.exited {
-                            "Disconnected"
+                            ("Offline", muted())
                         } else {
-                            "Connected"
+                            ("Live", ok())
                         };
-                        let state_color = if session.opening {
-                            accent()
-                        } else if session.exited {
-                            muted()
-                        } else {
-                            ok()
-                        };
-                        let (dot, _) =
-                            ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
-                        ui.painter().circle_filled(dot.center(), 3.0, state_color);
-                        ui.label(egui::RichText::new(state).size(13.0).color(muted()));
+                        status_dot(ui, state_color, 3.0);
+                        ui.label(egui::RichText::new(state).small().color(state_color));
                         let title_width = if tiny {
-                            64.0
+                            58.0
                         } else if compact {
-                            96.0
+                            92.0
                         } else {
-                            130.0
+                            140.0
                         };
                         ui.add_sized(
-                            [title_width, 20.0],
-                            egui::Label::new(egui::RichText::new(&session.title).size(13.0))
+                            [title_width, 18.0],
+                            egui::Label::new(egui::RichText::new(&session.title).small())
                                 .truncate(),
                         );
                         ui.label(
                             egui::RichText::new(format!("{}×{}", session.cols, session.rows))
-                                .size(13.0)
+                                .small()
+                                .monospace()
                                 .color(muted()),
                         );
                         if !compact {
                             let secs = session.connected_at.elapsed().as_secs();
                             ui.label(
                                 egui::RichText::new(format!("{:02}:{:02}", secs / 60, secs % 60))
-                                    .size(13.0)
+                                    .small()
+                                    .monospace()
                                     .color(muted()),
                             );
                         }
                     } else {
-                        ui.label(egui::RichText::new("Ready").size(13.0).color(muted()));
+                        ui.label(egui::RichText::new("Ready").small().color(muted()));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .selectable_label(self.composer_open, "Command")
-                            .on_hover_text(format!(
-                                "Show command composer ({}+Shift+P)",
-                                primary_key_label()
-                            ))
-                            .clicked()
+                        if status_pill(
+                            ui,
+                            "CMD",
+                            self.composer_open,
+                            accent(),
+                            &format!("Toggle command composer ({}+Shift+P)", primary_key_label()),
+                        )
+                        .clicked()
                         {
                             self.composer_open = !self.composer_open;
                         }
-                        if !tiny && ui.button("Reconnect").clicked() {
-                            self.reconnect_active();
+                        if !tiny
+                            && status_pill(
+                                ui,
+                                "SYNC",
+                                self.sync_input,
+                                warn(),
+                                &format!(
+                                    "Mirror live terminal keystrokes to selected sessions ({}+Shift+S)",
+                                    primary_key_label()
+                                ),
+                            )
+                            .clicked()
+                        {
+                            self.sync_input = !self.sync_input;
+                        }
+                        if !tiny
+                            && status_pill(
+                                ui,
+                                "LOG",
+                                active_logging,
+                                ok(),
+                                "Start / stop logging active session",
+                            )
+                            .clicked()
+                        {
+                            self.toggle_active_log();
+                        }
+                        if !tiny
+                            && status_pill(
+                                ui,
+                                "HL",
+                                self.highlight,
+                                info(),
+                                "Toggle output keyword highlighting",
+                            )
+                            .clicked()
+                        {
+                            self.highlight = !self.highlight;
+                            self.save_ui_settings();
+                        }
+                        if !compact
+                            && status_pill(
+                                ui,
+                                if self.split_dir == SplitDirection::Horizontal {
+                                    "SPL-H"
+                                } else {
+                                    "SPLIT"
+                                },
+                                self.split,
+                                accent(),
+                                "Toggle split pane view",
+                            )
+                            .clicked()
+                        {
+                            self.grid = false;
+                            self.split = !self.split;
+                        }
+                        if !compact
+                            && status_pill(ui, "GRID", self.grid, accent(), "Toggle 2×2 grid view")
+                                .clicked()
+                        {
+                            self.split = false;
+                            self.grid = !self.grid;
+                        }
+                        if !compact && active_tunnels > 0
+                            && status_pill(
+                                ui,
+                                &format!("TUN:{active_tunnels}"),
+                                true,
+                                ok(),
+                                "Open active SSH tunnels",
+                            )
+                            .clicked()
+                        {
+                            self.show_tunnels = true;
+                        }
+                        if !compact && vault::is_initialized() {
+                            let unlocked = self.vault.is_some();
+                            if status_pill(
+                                ui,
+                                if unlocked { "VAULT" } else { "LOCKED" },
+                                unlocked,
+                                if unlocked { ok() } else { warn() },
+                                "Open credential vault",
+                            )
+                            .clicked()
+                            {
+                                self.show_credentials = true;
+                            }
                         }
                         if !compact {
                             ui.label(
                                 egui::RichText::new(format!("{} MiB", self.runtime_rss_mib))
-                                    .size(13.0)
+                                    .small()
+                                    .monospace()
                                     .color(muted()),
                             )
                             .on_hover_text("Process resident memory (RSS)");
@@ -6627,27 +9674,42 @@ impl App {
                             .last_bell
                             .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
                         {
-                            ui.colored_label(accent(), "Bell");
-                        }
-                        if !compact {
-                            ui.label(
-                                egui::RichText::new(format!("{} tabs", self.sessions.len()))
-                                    .size(13.0)
-                                    .color(muted()),
-                            );
+                            pill(ui, "BELL", accent());
                         }
                     });
                 });
             });
 
-        // Bottom: editor-like command input panel.
+        // Bottom: Compact Command Composer with history.
         if self.composer_open {
             egui::Panel::bottom("cmdinput")
-                .exact_size(104.0)
-                .frame(card_frame())
+                .exact_size(dm.composer_h)
+                .frame(composer_frame())
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("COMMAND").small().color(muted()));
+                        ui.label(
+                            egui::RichText::new("COMMAND")
+                                .font(FontId::proportional(11.0))
+                                .strong()
+                                .color(muted()),
+                        );
+                        if !self.command_history.is_empty() {
+                            ui.menu_button("History", |ui| {
+                                for item in self
+                                    .command_history
+                                    .iter()
+                                    .rev()
+                                    .take(12)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                {
+                                    if ui.button(truncate_label(&item, 48)).clicked() {
+                                        self.command = item;
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let can_send = !self.command.trim().is_empty()
                                 && self.sessions.iter().enumerate().any(|(i, s)| {
@@ -6661,7 +9723,9 @@ impl App {
                                 });
                             if ui
                                 .add_enabled(can_send, primary_button("Send"))
-                                .on_hover_text("Enter sends; Shift+Enter adds a line")
+                                .on_hover_text(
+                                    "Enter sends · Shift+Enter newline · Alt+↑/↓ history",
+                                )
                                 .clicked()
                             {
                                 self.send_command(true);
@@ -6673,7 +9737,7 @@ impl App {
                             {
                                 self.send_command(false);
                             }
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
                             if ui
                                 .selectable_label(self.broadcast, "Broadcast")
                                 .on_hover_text("Send to selected targets")
@@ -6690,15 +9754,11 @@ impl App {
                                     .iter()
                                     .filter(|s| s.broadcast_selected && !s.exited && !s.opening)
                                     .count();
-                                ui.label(
-                                    egui::RichText::new(format!("{n} targets"))
-                                        .small()
-                                        .color(Color32::from_rgb(229, 192, 123)),
-                                );
+                                pill(ui, &format!("{n} targets"), warn());
                             } else if let Some(s) = self.sessions.get(self.active) {
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(format!("To: {}", s.title))
+                                        egui::RichText::new(format!("→ {}", s.title))
                                             .small()
                                             .color(muted()),
                                     )
@@ -6707,31 +9767,40 @@ impl App {
                             }
                         });
                     });
+                    if ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp)) {
+                        self.navigate_command_history(true);
+                    } else if ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowDown))
+                    {
+                        self.navigate_command_history(false);
+                    }
                     if command_input::show(ui, &mut self.command) {
                         self.send_command(true);
                     }
                 });
         }
 
-        // Left: devices. Collapse it from the header, the View menu,
-        // Ctrl+Shift+B, or by dragging the resize handle past its minimum width.
+        // Left: Devices sidebar with All / Favorites / Recent & protocol filter chips.
         let sidebar_was_visible = self.show_sidebar;
         let mut sidebar_open = self.show_sidebar;
         let mut hide_sidebar = false;
-        let sidebar_min = (ui.available_width() * 0.35).clamp(140.0, 190.0);
-        let sidebar_max = (ui.available_width() * 0.60).clamp(190.0, 360.0);
+        let sidebar_min = (ui.available_width() * 0.35).clamp(140.0, 185.0);
+        let sidebar_max = (ui.available_width() * 0.60).clamp(185.0, 340.0);
         let sidebar_rendered = egui::Panel::left("sidebar")
             .resizable(true)
-            .default_size(244.0)
+            .default_size(236.0)
             .min_size(sidebar_min)
             .max_size(sidebar_max)
             .frame(panel_frame())
             .show_collapsible(ui, &mut sidebar_open, |ui| {
-                ui.add_space(2.0);
-                let narrow = ui.available_width() < 240.0;
+                let narrow = ui.available_width() < 215.0;
                 ui.horizontal(|ui| {
                     if !narrow {
-                        ui.label(egui::RichText::new("DEVICES").small().color(muted()));
+                        ui.label(
+                            egui::RichText::new("INVENTORY")
+                                .font(FontId::proportional(11.0))
+                                .strong()
+                                .color(muted()),
+                        );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
@@ -6742,7 +9811,7 @@ impl App {
                             self.editor = Some(EditorState::new());
                         }
                         if ui
-                            .compact(if narrow { "⊞" } else { "+ Folder" })
+                            .compact(if narrow { "⊞" } else { "+ Dir" })
                             .on_hover_text("Create a folder")
                             .clicked()
                         {
@@ -6760,38 +9829,107 @@ impl App {
                         }
                     });
                 });
+
+                // Segmented view: All | ★ Fav | Recent.
+                let prev_tab = self.sidebar_tab;
+                segmented_tabs(
+                    ui,
+                    &mut self.sidebar_tab,
+                    &[
+                        (SidebarTab::All, "All"),
+                        (SidebarTab::Favorites, "★ Fav"),
+                        (SidebarTab::Recent, "Recent"),
+                    ],
+                );
+                if self.sidebar_tab != prev_tab {
+                    self.refilter_devices();
+                    if self.sidebar_tab == SidebarTab::Recent {
+                        self.refresh_recent();
+                    }
+                }
+
+                if self.sidebar_tab == SidebarTab::Recent {
+                    ui.add_space(4.0);
+                    let mut open_recent_id: Option<String> = None;
+                    let mut open_recent_quick: Option<String> = None;
+                    egui::ScrollArea::vertical()
+                        .id_salt("recent-list")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if self.recent_connections.is_empty() {
+                                empty_state(
+                                    ui,
+                                    "No recent connections",
+                                    "Devices you connect to appear here for one-click access.",
+                                );
+                            }
+                            for item in &self.recent_connections {
+                                let label = truncate_label(&item.safe_host_label, 30);
+                                let resp = ui
+                                    .add_sized(
+                                        [ui.available_width(), 26.0],
+                                        egui::Button::selectable(false, label).corner_radius(4),
+                                    )
+                                    .on_hover_text(&item.last_used_at);
+                                if resp.clicked() {
+                                    if let Some(sid) = &item.session_id {
+                                        open_recent_id = Some(sid.clone());
+                                    } else {
+                                        open_recent_quick = Some(item.safe_host_label.clone());
+                                    }
+                                }
+                            }
+                        });
+                    if let Some(sid) = open_recent_id {
+                        if let Some(dev) = self.devices.iter().find(|d| d.id == sid).cloned() {
+                            self.open_saved(&dev);
+                        }
+                    } else if let Some(target) = open_recent_quick {
+                        self.quick = target;
+                        self.connect_quick();
+                    }
+                    return;
+                }
+
                 ui.add(
                     egui::TextEdit::singleline(&mut self.dev_filter)
-                        .hint_text("Search devices…")
+                        .hint_text("Filter name, host, user, #tag…")
                         .desired_width(f32::INFINITY),
                 );
-                ui.add_space(8.0);
+                // Protocol filter pills + quick actions.
                 ui.horizontal(|ui| {
-                    if ui.available_width() >= 190.0 {
-                        ui.label(
-                            egui::RichText::new(format!("{} devices", self.devices.len()))
-                                .small()
-                                .color(muted()),
-                        );
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.compact("Refresh").clicked() {
-                            self.refresh_folders();
-                            self.refresh_devices();
-                        }
-                        if ui
-                            .compact("T")
-                            .on_hover_text(format!(
-                                "Search and connect ({}+T)",
-                                primary_key_label()
-                            ))
-                            .clicked()
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let prev_proto = self.protocol_filter;
+                    for (pf, lbl) in [
+                        (ProtocolFilter::All, "All"),
+                        (ProtocolFilter::Ssh, "SSH"),
+                        (ProtocolFilter::Telnet, "TEL"),
+                        (ProtocolFilter::Serial, "COM"),
+                    ] {
+                        if status_pill(
+                            ui,
+                            lbl,
+                            self.protocol_filter == pf,
+                            accent(),
+                            "Filter by protocol",
+                        )
+                        .clicked()
                         {
-                            self.open_connect_palette();
+                            self.protocol_filter = pf;
                         }
-                    });
+                    }
+                    if self.protocol_filter != prev_proto {
+                        self.refilter_devices();
+                    }
+                    if !narrow {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.compact("↻").on_hover_text("Refresh devices").clicked() {
+                                self.refresh_folders();
+                                self.refresh_devices();
+                            }
+                        });
+                    }
                 });
-                ui.add_space(4.0);
                 if self.applied_filter != self.dev_filter {
                     self.refilter_devices();
                 }
@@ -6799,6 +9937,12 @@ impl App {
                     .sessions
                     .get(self.active)
                     .and_then(|s| s.saved_id.as_deref());
+                let live_ids: HashSet<&str> = self
+                    .sessions
+                    .iter()
+                    .filter(|s| !s.exited)
+                    .filter_map(|s| s.saved_id.as_deref())
+                    .collect();
                 let folder_choices = self.folder_choices();
                 let action = if self.sidebar_shows_tree() {
                     device_list::show_tree(
@@ -6807,34 +9951,35 @@ impl App {
                         &self.device_indices,
                         &self.folders,
                         active_saved,
+                        &live_ids,
                         &folder_choices,
                     )
                 } else if self.device_indices.is_empty() {
-                    ui.add_space(16.0);
-                    ui.label(
-                        egui::RichText::new(if self.devices.is_empty() {
+                    empty_state(
+                        ui,
+                        if self.devices.is_empty() {
                             "No devices yet"
+                        } else if self.sidebar_tab == SidebarTab::Favorites {
+                            "No pinned favorites"
                         } else {
                             "No matching devices"
-                        })
-                        .color(muted()),
-                    );
-                    ui.label(
-                        egui::RichText::new(if self.devices.is_empty() {
-                            "Add a device to connect in one click."
+                        },
+                        if self.devices.is_empty() {
+                            "Click + New to save an SSH, Telnet, or Serial device."
+                        } else if self.sidebar_tab == SidebarTab::Favorites {
+                            "Hover any device and click ☆ to pin it."
                         } else {
-                            "Try a different name, host, or tag."
-                        })
-                        .small()
-                        .color(muted()),
+                            "Try another name, host, protocol, or #tag."
+                        },
                     );
                     None
                 } else {
-                    device_list::show(
+                    device_list::show_with_live(
                         ui,
                         &self.devices,
                         &self.device_indices,
                         active_saved,
+                        &live_ids,
                         &folder_choices,
                     )
                 };
@@ -6853,6 +9998,15 @@ impl App {
                         }
                         device_list::Action::Delete(i) => {
                             self.device_delete = Some(self.devices[i].clone());
+                        }
+                        device_list::Action::ToggleFavorite(i) => {
+                            self.toggle_favorite(i);
+                        }
+                        device_list::Action::ConnectFolder(folder_id) => {
+                            self.connect_folder(&folder_id, false);
+                        }
+                        device_list::Action::ConnectFolderGrid(folder_id) => {
+                            self.connect_folder(&folder_id, true);
                         }
                         device_list::Action::PickFolder(i) => {
                             self.folder_pick = Some(FolderPick {
@@ -6898,37 +10052,97 @@ impl App {
                         .stroke(Stroke::new(1.0, border())),
                 )
                 .show(ui, |ui| {
-                    ui.add_space(6.0);
-                    let (rect, response) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 26.0),
-                        egui::Sense::click(),
-                    );
-                    let button = rect.shrink2(Vec2::new(4.0, 2.0));
-                    if response.hovered() {
-                        ui.painter()
-                            .rect_filled(button, 5.0, Color32::from_rgb(0x20, 0x26, 0x2D));
-                    }
-                    ui.painter().text(
-                        button.center(),
-                        Align2::CENTER_CENTER,
+                    ui.add_space(4.0);
+                    let rail_btn =
+                        |ui: &mut egui::Ui, glyph: &str, tip: &str, active: bool| -> bool {
+                            let (rect, response) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 24.0),
+                                egui::Sense::click(),
+                            );
+                            let button = rect.shrink2(Vec2::new(3.0, 2.0));
+                            if active {
+                                ui.painter().rect_filled(button, 4.0, tint(accent(), 36));
+                            } else if response.hovered() {
+                                ui.painter().rect_filled(button, 4.0, surface_hover());
+                            }
+                            ui.painter().text(
+                                button.center(),
+                                Align2::CENTER_CENTER,
+                                glyph,
+                                FontId::proportional(13.0),
+                                if active {
+                                    accent()
+                                } else if response.hovered() {
+                                    text_c()
+                                } else {
+                                    muted()
+                                },
+                            );
+                            response
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(tip)
+                                .clicked()
+                        };
+                    if rail_btn(
+                        ui,
                         "»",
-                        FontId::proportional(15.0),
-                        if response.hovered() {
-                            text_c()
-                        } else {
-                            muted()
-                        },
-                    );
-                    if response
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(format!(
-                            "Show devices sidebar ({}+Shift+B)",
-                            primary_key_label()
-                        ))
-                        .clicked()
-                    {
+                        &format!("Show devices sidebar ({}+Shift+B)", primary_key_label()),
+                        false,
+                    ) {
                         self.show_sidebar = true;
                         self.save_ui_settings();
+                    }
+                    ui.separator();
+                    if rail_btn(
+                        ui,
+                        "⚡",
+                        "Connect palette (Ctrl+T)",
+                        self.connect_palette.is_some(),
+                    ) {
+                        self.open_connect_palette();
+                    }
+                    if rail_btn(
+                        ui,
+                        "⌘",
+                        "Command Palette (Ctrl+K)",
+                        self.command_palette.is_some(),
+                    ) {
+                        self.open_command_palette();
+                    }
+                    if rail_btn(
+                        ui,
+                        "☰",
+                        "Sessions Manager (Ctrl+Shift+E)",
+                        self.show_sessions,
+                    ) {
+                        self.show_sessions = !self.show_sessions;
+                    }
+                    if rail_btn(ui, "⊞", "Toggle Grid monitor", self.grid) {
+                        self.split = false;
+                        self.grid = !self.grid;
+                    }
+                    if rail_btn(
+                        ui,
+                        "◈",
+                        "Network Toolbox (IPv4/IPv6/ISO/TCP)",
+                        self.show_toolbox,
+                    ) {
+                        self.show_toolbox = !self.show_toolbox;
+                    }
+                    if rail_btn(ui, "▤", "SFTP Browser", self.show_sftp) {
+                        self.show_sftp = !self.show_sftp;
+                    }
+                    if rail_btn(ui, "⇆", "SSH Tunnels", self.show_tunnels) {
+                        self.show_tunnels = !self.show_tunnels;
+                    }
+                    if rail_btn(ui, "≡", "Session Logs Viewer", self.logs_viewer.open) {
+                        self.logs_viewer.open = !self.logs_viewer.open;
+                        if self.logs_viewer.open {
+                            self.refresh_logs();
+                        }
+                    }
+                    if rail_btn(ui, "⚙", "Settings (Ctrl+,)", self.show_settings) {
+                        self.show_settings = !self.show_settings;
                     }
                 });
         }
@@ -7020,110 +10234,468 @@ impl App {
                 });
         }
 
-        // Status strip.
-        // Centre: terminal inside rounded card(s).
+        // Centre: terminal inside standardized single / split / grid panes.
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::NONE.fill(bg()).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
-                let make_card = || {
+                let make_card = |focused: bool, show_border: bool| {
                     egui::Frame::NONE
                         .fill(bg())
-                        .inner_margin(Margin::symmetric(12, 10))
+                        .stroke(if show_border {
+                            Stroke::new(1.0, if focused { accent() } else { border() })
+                        } else {
+                            Stroke::NONE
+                        })
+                        .inner_margin(Margin::symmetric(8, 6))
                 };
                 if self.grid && self.sessions.len() >= 2 {
-                    ui.columns(2, |cols| {
-                        let n = self.sessions.len();
+                    let n = self.sessions.len();
+                    let cols_count = if n >= 5 { 3 } else { 2 };
+                    let mut maximize_idx: Option<usize> = None;
+                    let mut toggle_bcast_idx: Option<usize> = None;
+                    ui.columns(cols_count, |cols| {
                         for (ci, col) in cols.iter_mut().enumerate() {
                             let idx_a = ci * 2;
                             let idx_b = ci * 2 + 1;
-                            let h = (col.available_height() - 6.0) / 2.0;
+                            let h = (col.available_height() - 4.0) / 2.0;
                             let w = col.available_width();
-                            if idx_a < n {
-                                col.allocate_ui_with_layout(
-                                    Vec2::new(w, h),
-                                    Layout::top_down(Align::Min),
-                                    |ui| {
-                                        make_card().show(ui, |ui| {
-                                            ui.set_min_size(ui.available_size());
-                                            self.terminal_pane(ui, idx_a);
-                                        });
-                                    },
-                                );
-                            }
-                            if idx_b < n {
-                                col.allocate_ui_with_layout(
-                                    Vec2::new(w, h),
-                                    Layout::top_down(Align::Min),
-                                    |ui| {
-                                        make_card().show(ui, |ui| {
-                                            ui.set_min_size(ui.available_size());
-                                            self.terminal_pane(ui, idx_b);
-                                        });
-                                    },
-                                );
+                            for idx in [idx_a, idx_b] {
+                                if idx < n {
+                                    let is_active = idx == self.active;
+                                    let title = self.sessions[idx].title.clone();
+                                    let proto = self.sessions[idx].origin.protocol().to_string();
+                                    let alive = !self.sessions[idx].exited;
+                                    let bcast = self.sessions[idx].broadcast_selected;
+                                    let tc = self.sessions[idx].tab_color;
+                                    col.allocate_ui_with_layout(
+                                        Vec2::new(w, h),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            make_card(is_active, true).show(ui, |ui| {
+                                                ui.set_min_size(ui.available_size());
+                                                ui.horizontal(|ui| {
+                                                    status_dot(
+                                                        ui,
+                                                        tc.color().unwrap_or_else(|| {
+                                                            if alive {
+                                                                ok()
+                                                            } else {
+                                                                muted()
+                                                            }
+                                                        }),
+                                                        2.5,
+                                                    );
+                                                    protocol_badge(ui, &proto);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&title)
+                                                                .small()
+                                                                .strong()
+                                                                .color(if is_active {
+                                                                    text_c()
+                                                                } else {
+                                                                    muted()
+                                                                }),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            if ui
+                                                                .compact("⤢")
+                                                                .on_hover_text("Maximize this pane")
+                                                                .clicked()
+                                                            {
+                                                                maximize_idx = Some(idx);
+                                                            }
+                                                            if status_pill(
+                                                                ui,
+                                                                "B",
+                                                                bcast,
+                                                                warn(),
+                                                                "Include pane in Sync / Broadcast",
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                toggle_bcast_idx = Some(idx);
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                                ui.separator();
+                                                self.terminal_pane(ui, idx);
+                                            });
+                                        },
+                                    );
+                                }
                             }
                         }
                     });
+                    if let Some(i) = toggle_bcast_idx {
+                        if let Some(s) = self.sessions.get_mut(i) {
+                            s.broadcast_selected = !s.broadcast_selected;
+                        }
+                    }
+                    if let Some(i) = maximize_idx {
+                        self.grid = false;
+                        self.focus_tab(i);
+                    }
                     return;
                 }
                 if self.split && self.sessions.len() >= 2 {
+                    let primary_idx = self.active.min(self.sessions.len() - 1);
+                    let mut secondary_idx = self.split_secondary.min(self.sessions.len() - 1);
+                    if secondary_idx == primary_idx {
+                        secondary_idx = (primary_idx + 1) % self.sessions.len();
+                        self.split_secondary = secondary_idx;
+                    }
                     let total_w = ui.available_width();
-                    let h = ui.available_height();
-                    let w1 = (total_w * self.split_ratio).clamp(120.0, total_w - 126.0);
-                    let w2 = (total_w - w1 - 6.0).max(120.0);
-                    ui.horizontal(|ui| {
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(w1, h),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                make_card().show(ui, |ui| {
-                                    ui.set_min_size(ui.available_size());
-                                    self.terminal_pane(ui, 0);
-                                });
-                            },
-                        );
-                        let div = ui.allocate_response(Vec2::new(6.0, h), egui::Sense::drag());
-                        if div.dragged() {
-                            self.split_ratio =
-                                (self.split_ratio + div.drag_delta().x / total_w).clamp(0.2, 0.8);
+                    let total_h = ui.available_height();
+                    let mut swap = false;
+                    let mut toggle_dir = false;
+                    let mut close_split = false;
+                    let session_titles: Vec<String> =
+                        self.sessions.iter().map(|s| s.title.clone()).collect();
+
+                    let draw_pane_header =
+                        |ui: &mut egui::Ui,
+                         pane_idx: usize,
+                         is_secondary: bool,
+                         active_idx: usize,
+                         split_secondary: &mut usize,
+                         swap: &mut bool,
+                         toggle_dir: &mut bool,
+                         close_split: &mut bool,
+                         split_dir: SplitDirection,
+                         titles: &[String],
+                         proto: &str,
+                         alive: bool| {
+                            ui.horizontal(|ui| {
+                                status_dot(ui, if alive { ok() } else { muted() }, 2.5);
+                                protocol_badge(ui, proto);
+                                if is_secondary {
+                                    egui::ComboBox::from_id_salt("split-secondary-pick")
+                                        .selected_text(truncate_label(&titles[pane_idx], 24))
+                                        .width(150.0)
+                                        .show_ui(ui, |ui| {
+                                            for (i, t) in titles.iter().enumerate() {
+                                                if i != active_idx {
+                                                    ui.selectable_value(
+                                                        split_secondary,
+                                                        i,
+                                                        truncate_label(t, 28),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new(truncate_label(&titles[pane_idx], 28))
+                                            .small()
+                                            .strong()
+                                            .color(if pane_idx == active_idx {
+                                                text_c()
+                                            } else {
+                                                muted()
+                                            }),
+                                    );
+                                }
+                                if is_secondary {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.compact("✕").on_hover_text("Close split").clicked()
+                                        {
+                                            *close_split = true;
+                                        }
+                                        if ui
+                                            .compact(if split_dir == SplitDirection::Vertical {
+                                                "⬍"
+                                            } else {
+                                                "⬌"
+                                            })
+                                            .on_hover_text("Switch vertical / horizontal split")
+                                            .clicked()
+                                        {
+                                            *toggle_dir = true;
+                                        }
+                                        if ui.compact("⇄").on_hover_text("Swap panes").clicked() {
+                                            *swap = true;
+                                        }
+                                    });
+                                }
+                            });
+                            ui.separator();
+                        };
+
+                    let p1_proto = self.sessions[primary_idx].origin.protocol().to_string();
+                    let p1_alive = !self.sessions[primary_idx].exited;
+                    let p2_proto = self.sessions[secondary_idx].origin.protocol().to_string();
+                    let p2_alive = !self.sessions[secondary_idx].exited;
+
+                    match self.split_dir {
+                        SplitDirection::Vertical => {
+                            let w1 = (total_w * self.split_ratio)
+                                .clamp(120.0, (total_w - 126.0).max(120.0));
+                            let w2 = (total_w - w1 - 6.0).max(120.0);
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(w1, total_h),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        make_card(self.active == primary_idx, true).show(
+                                            ui,
+                                            |ui| {
+                                                ui.set_min_size(ui.available_size());
+                                                draw_pane_header(
+                                                    ui,
+                                                    primary_idx,
+                                                    false,
+                                                    self.active,
+                                                    &mut self.split_secondary,
+                                                    &mut swap,
+                                                    &mut toggle_dir,
+                                                    &mut close_split,
+                                                    self.split_dir,
+                                                    &session_titles,
+                                                    &p1_proto,
+                                                    p1_alive,
+                                                );
+                                                self.terminal_pane(ui, primary_idx);
+                                            },
+                                        );
+                                    },
+                                );
+                                let div = ui
+                                    .allocate_response(Vec2::new(6.0, total_h), egui::Sense::drag())
+                                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                                if div.dragged() {
+                                    self.split_ratio = (self.split_ratio
+                                        + div.drag_delta().x / total_w)
+                                        .clamp(0.2, 0.8);
+                                }
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(w2, total_h),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        make_card(self.active == secondary_idx, true).show(
+                                            ui,
+                                            |ui| {
+                                                ui.set_min_size(ui.available_size());
+                                                draw_pane_header(
+                                                    ui,
+                                                    secondary_idx,
+                                                    true,
+                                                    self.active,
+                                                    &mut self.split_secondary,
+                                                    &mut swap,
+                                                    &mut toggle_dir,
+                                                    &mut close_split,
+                                                    self.split_dir,
+                                                    &session_titles,
+                                                    &p2_proto,
+                                                    p2_alive,
+                                                );
+                                                self.terminal_pane(ui, secondary_idx);
+                                            },
+                                        );
+                                    },
+                                );
+                            });
                         }
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(w2, h),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                make_card().show(ui, |ui| {
-                                    ui.set_min_size(ui.available_size());
-                                    self.terminal_pane(ui, 1);
-                                });
-                            },
-                        );
-                    });
+                        SplitDirection::Horizontal => {
+                            let h1 = (total_h * self.split_ratio)
+                                .clamp(90.0, (total_h - 96.0).max(90.0));
+                            let h2 = (total_h - h1 - 6.0).max(90.0);
+                            ui.vertical(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(total_w, h1),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        make_card(self.active == primary_idx, true).show(
+                                            ui,
+                                            |ui| {
+                                                ui.set_min_size(ui.available_size());
+                                                draw_pane_header(
+                                                    ui,
+                                                    primary_idx,
+                                                    false,
+                                                    self.active,
+                                                    &mut self.split_secondary,
+                                                    &mut swap,
+                                                    &mut toggle_dir,
+                                                    &mut close_split,
+                                                    self.split_dir,
+                                                    &session_titles,
+                                                    &p1_proto,
+                                                    p1_alive,
+                                                );
+                                                self.terminal_pane(ui, primary_idx);
+                                            },
+                                        );
+                                    },
+                                );
+                                let div = ui
+                                    .allocate_response(Vec2::new(total_w, 6.0), egui::Sense::drag())
+                                    .on_hover_cursor(egui::CursorIcon::ResizeVertical);
+                                if div.dragged() {
+                                    self.split_ratio = (self.split_ratio
+                                        + div.drag_delta().y / total_h)
+                                        .clamp(0.2, 0.8);
+                                }
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(total_w, h2),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        make_card(self.active == secondary_idx, true).show(
+                                            ui,
+                                            |ui| {
+                                                ui.set_min_size(ui.available_size());
+                                                draw_pane_header(
+                                                    ui,
+                                                    secondary_idx,
+                                                    true,
+                                                    self.active,
+                                                    &mut self.split_secondary,
+                                                    &mut swap,
+                                                    &mut toggle_dir,
+                                                    &mut close_split,
+                                                    self.split_dir,
+                                                    &session_titles,
+                                                    &p2_proto,
+                                                    p2_alive,
+                                                );
+                                                self.terminal_pane(ui, secondary_idx);
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                        }
+                    }
+                    if swap {
+                        self.active = secondary_idx;
+                        self.split_secondary = primary_idx;
+                    }
+                    if toggle_dir {
+                        self.split_dir = match self.split_dir {
+                            SplitDirection::Vertical => SplitDirection::Horizontal,
+                            SplitDirection::Horizontal => SplitDirection::Vertical,
+                        };
+                    }
+                    if close_split {
+                        self.split = false;
+                    }
                     return;
                 }
-                make_card().show(ui, |ui| {
+                make_card(false, false).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
                     if self.search_open {
+                        let matches = self.search_match_lines_for_active();
+                        if matches.is_empty() {
+                            self.search_active_line = None;
+                            self.search_cursor = 0;
+                        } else if self.search_cursor >= matches.len() {
+                            self.search_cursor = 0;
+                        }
+                        let mut go_next = false;
+                        let mut go_prev = false;
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("FIND").small().color(muted()));
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.label(egui::RichText::new("FIND").small().strong().color(muted()));
+                            let before = self.search.clone();
                             let response = ui.add(
                                 egui::TextEdit::singleline(&mut self.search)
-                                    .hint_text("search output…")
-                                    .desired_width(260.0),
+                                    .hint_text("Search scrollback…")
+                                    .desired_width(210.0),
                             );
+                            if self.search != before {
+                                self.search_cursor = 0;
+                                let updated = self.search_match_lines_for_active();
+                                self.search_active_line = updated.first().copied();
+                                if let Some(line) = self.search_active_line {
+                                    if let Some(sess) = self.sessions.get_mut(self.active) {
+                                        sess.scroll_to_line(line);
+                                    }
+                                }
+                            }
                             if self.search_focus {
                                 response.request_focus();
                                 self.search_focus = false;
                             }
-                            if response.has_focus()
-                                && ui.input(|input| input.key_pressed(egui::Key::Escape))
-                            {
-                                self.search_open = false;
+                            if response.has_focus() {
+                                if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                                    self.search_open = false;
+                                } else if ui.input(|input| {
+                                    input.key_pressed(egui::Key::Enter) && input.modifiers.shift
+                                }) {
+                                    go_prev = true;
+                                } else if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                                    go_next = true;
+                                }
                             }
-                            if ui.button("✕").clicked() {
+                            if status_pill(ui, "Aa", self.search_case, accent(), "Match case")
+                                .clicked()
+                            {
+                                self.search_case = !self.search_case;
+                            }
+                            if status_pill(
+                                ui,
+                                ".*",
+                                self.search_regex,
+                                accent(),
+                                "Regular expression",
+                            )
+                            .clicked()
+                            {
+                                self.search_regex = !self.search_regex;
+                            }
+                            if ui
+                                .compact("↑")
+                                .on_hover_text("Previous match (Shift+Enter)")
+                                .clicked()
+                            {
+                                go_prev = true;
+                            }
+                            if ui
+                                .compact("↓")
+                                .on_hover_text("Next match (Enter)")
+                                .clicked()
+                            {
+                                go_next = true;
+                            }
+                            let count_label = if self.search.is_empty() {
+                                String::new()
+                            } else if matches.is_empty() {
+                                "0 matches".into()
+                            } else {
+                                format!("{}/{}", self.search_cursor + 1, matches.len())
+                            };
+                            if !count_label.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(count_label).small().monospace().color(
+                                        if matches.is_empty() {
+                                            danger()
+                                        } else {
+                                            muted()
+                                        },
+                                    ),
+                                );
+                            }
+                            if ui
+                                .compact("✕")
+                                .on_hover_text("Close find bar (Esc)")
+                                .clicked()
+                            {
                                 self.search.clear();
+                                self.search_active_line = None;
                                 self.search_open = false;
                             }
                         });
+                        if go_next {
+                            self.jump_search_match(true);
+                        } else if go_prev {
+                            self.jump_search_match(false);
+                        }
                         ui.separator();
                     }
                     self.terminal_pane(ui, self.active.min(self.sessions.len().saturating_sub(1)));
@@ -7158,8 +10730,7 @@ impl App {
             ctx.request_repaint_after(self.flash_until.saturating_duration_since(Instant::now()));
         }
 
-        // Device editor window. State is taken out, edited, and put back so
-        // typed text persists across frames (a clone would revert every key).
+        // Standardized compact Device Editor window.
         if let Some(mut ed) = self.editor.take() {
             let mut close = false;
             let mut save = false;
@@ -7172,12 +10743,19 @@ impl App {
             egui::Window::new(title)
                 .collapsible(false)
                 .resizable(false)
+                .vscroll(true)
+                .max_height((ctx.content_rect().height() - 64.0).max(240.0))
+                .default_width(480.0)
                 .show(&ctx, |ui| {
-                    ui.horizontal(|ui| {
+                    section_header(ui, "Connection");
+                    form_grid("dev-ed-conn", ui, |ui| {
                         ui.label("Name");
-                        ui.text_edit_singleline(&mut ed.name);
-                    });
-                    ui.horizontal(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut ed.name).desired_width(220.0));
+                            ui.checkbox(&mut ed.is_favorite, "★ Favorite");
+                        });
+                        ui.end_row();
+
                         ui.label("Folder");
                         let choices = self.folder_choices();
                         let selected = choices
@@ -7195,186 +10773,256 @@ impl App {
                                     }
                                 }
                             });
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Vendor");
-                        egui::ComboBox::from_id_salt("ed-vendor")
-                            .selected_text(
-                                VENDORS
-                                    .get(self.vendor_idx)
-                                    .map(|v| v.label)
-                                    .unwrap_or("(none)"),
-                            )
-                            .show_ui(ui, |ui| {
-                                for (i, v) in VENDORS.iter().enumerate() {
-                                    if ui.selectable_label(self.vendor_idx == i, v.label).clicked()
-                                    {
-                                        self.vendor_idx = i;
-                                        if let Some((p, b, l)) = self.apply_vendor(v.label) {
-                                            ed.pager = p;
-                                            ed.backspace = b;
-                                            if ed.login_script.trim().is_empty() {
-                                                ed.login_script = l;
+                        ui.end_row();
+
+                        ui.label("Protocol & Port");
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("ed-proto")
+                                .selected_text(ed.protocol.to_uppercase())
+                                .width(100.0)
+                                .show_ui(ui, |ui| {
+                                    for p in ["ssh", "telnet", "serial"] {
+                                        if ui
+                                            .selectable_value(
+                                                &mut ed.protocol,
+                                                p.to_string(),
+                                                p.to_uppercase(),
+                                            )
+                                            .changed()
+                                        {
+                                            ed.port = match p {
+                                                "telnet" => 23,
+                                                "ssh" => 22,
+                                                _ => ed.port,
+                                            };
+                                        }
+                                    }
+                                });
+                            if ed.protocol != "serial" {
+                                ui.add(egui::DragValue::new(&mut ed.port).range(1..=65535));
+                            }
+                            ui.label("Vendor");
+                            egui::ComboBox::from_id_salt("ed-vendor")
+                                .selected_text(
+                                    VENDORS
+                                        .get(self.vendor_idx)
+                                        .map(|v| v.label)
+                                        .unwrap_or("(none)"),
+                                )
+                                .width(135.0)
+                                .show_ui(ui, |ui| {
+                                    for (i, v) in VENDORS.iter().enumerate() {
+                                        if ui
+                                            .selectable_label(self.vendor_idx == i, v.label)
+                                            .clicked()
+                                        {
+                                            self.vendor_idx = i;
+                                            if let Some((p, b, l)) = self.apply_vendor(v.label) {
+                                                ed.pager = p;
+                                                ed.backspace = b;
+                                                if ed.login_script.trim().is_empty() {
+                                                    ed.login_script = l;
+                                                }
                                             }
                                         }
                                     }
-                                }
-                            });
-                    });
-                    ui.horizontal(|ui| {
+                                });
+                        });
+                        ui.end_row();
+
                         ui.label(if ed.protocol == "serial" {
-                            "Device"
+                            "Device path"
                         } else {
-                            "Host"
+                            "Host / IP"
                         });
-                        ui.text_edit_singleline(&mut ed.host);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Port");
-                        ui.add(egui::DragValue::new(&mut ed.port).range(1..=65535));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Protocol");
-                        egui::ComboBox::from_id_salt("ed-proto")
-                            .selected_text(ed.protocol.to_uppercase())
-                            .show_ui(ui, |ui| {
-                                for p in ["ssh", "telnet", "serial"] {
-                                    ui.selectable_value(
-                                        &mut ed.protocol,
-                                        p.to_string(),
-                                        p.to_uppercase(),
-                                    );
-                                }
-                            });
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Username");
-                        ui.text_edit_singleline(&mut ed.username);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Credential");
-                        let creds = self.db.list_credentials().unwrap_or_default();
-                        let selected = if ed.credential.is_empty() {
-                            "(prompt each time)".to_string()
-                        } else {
-                            ed.credential.clone()
-                        };
-                        egui::ComboBox::from_id_salt("ed-cred")
-                            .selected_text(selected)
-                            .width(260.0)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut ed.credential,
-                                    String::new(),
-                                    "(prompt each time)",
-                                );
-                                for c in &creds {
-                                    let label = if c.tags.is_empty() {
-                                        c.name.clone()
-                                    } else {
-                                        format!("{}  #{}", c.name, c.tags.join(" #"))
-                                    };
-                                    ui.selectable_value(&mut ed.credential, c.name.clone(), label);
-                                }
-                            });
-                        if let Some(c) = creds.iter().find(|c| c.name == ed.credential) {
-                            let who = c.username.clone().unwrap_or_else(|| "-".into());
-                            ui.label(
-                                egui::RichText::new(format!("user {who}"))
-                                    .small()
-                                    .color(muted()),
-                            );
-                            if !c.tags.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(format!("#{}", c.tags.join(" #")))
-                                        .small()
-                                        .color(accent()),
-                                );
-                            }
-                        }
-                    });
-                    if ed.protocol != "serial" {
-                        ui.horizontal(|ui| {
-                            ui.label("Password");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ed.host)
+                                .desired_width(320.0)
+                                .hint_text(if ed.protocol == "serial" {
+                                    "/dev/ttyUSB0"
+                                } else {
+                                    "10.0.0.1 or pe-jkt-01.net"
+                                }),
+                        );
+                        ui.end_row();
+
+                        if ed.protocol != "serial" {
+                            ui.label("Username");
                             ui.add(
-                                egui::TextEdit::singleline(&mut ed.password)
-                                    .password(!ed.reveal_password)
-                                    .desired_width(226.0)
-                                    .hint_text(if ed.credential.is_empty() {
-                                        "save for this device"
-                                    } else {
-                                        "leave blank to keep current"
-                                    }),
+                                egui::TextEdit::singleline(&mut ed.username).desired_width(220.0),
                             );
-                            ui.checkbox(&mut ed.reveal_password, "Show");
+                            ui.end_row();
+
+                            ui.label("Credential");
+                            let creds = self.db.list_credentials().unwrap_or_default();
+                            let selected = if ed.credential.is_empty() {
+                                "(prompt each time)".to_string()
+                            } else {
+                                ed.credential.clone()
+                            };
+                            ui.horizontal(|ui| {
+                                egui::ComboBox::from_id_salt("ed-cred")
+                                    .selected_text(selected)
+                                    .width(220.0)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut ed.credential,
+                                            String::new(),
+                                            "(prompt each time)",
+                                        );
+                                        for c in &creds {
+                                            let label = if c.tags.is_empty() {
+                                                c.name.clone()
+                                            } else {
+                                                format!("{}  #{}", c.name, c.tags.join(" #"))
+                                            };
+                                            ui.selectable_value(
+                                                &mut ed.credential,
+                                                c.name.clone(),
+                                                label,
+                                            );
+                                        }
+                                    });
+                                if let Some(c) = creds.iter().find(|c| c.name == ed.credential) {
+                                    if let Some(who) = c.username.as_deref() {
+                                        ui.label(
+                                            egui::RichText::new(format!("user {who}"))
+                                                .small()
+                                                .color(muted()),
+                                        );
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label("Password");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut ed.password)
+                                        .password(!ed.reveal_password)
+                                        .desired_width(220.0)
+                                        .hint_text(if ed.credential.is_empty() {
+                                            "save for this device"
+                                        } else {
+                                            "leave blank to keep current"
+                                        }),
+                                );
+                                ui.checkbox(&mut ed.reveal_password, "Show");
+                            });
+                            ui.end_row();
+                        }
+
+                        if ed.protocol == "ssh" {
+                            ui.label("ProxyJump");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut ed.proxy_jump)
+                                    .desired_width(320.0)
+                                    .hint_text("optional bastion, e.g. jump@10.0.0.254"),
+                            );
+                            ui.end_row();
+
+                            ui.label("Identity file");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut ed.identity_file)
+                                    .desired_width(320.0)
+                                    .hint_text("optional key path, e.g. ~/.ssh/id_ed25519"),
+                            );
+                            ui.end_row();
+                        }
+
+                        ui.label("Tags");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ed.tags)
+                                .desired_width(320.0)
+                                .hint_text("comma-separated, e.g. core, jakarta, bgp"),
+                        );
+                        ui.end_row();
+
+                        ui.label("Pager & BS");
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("ed-pager")
+                                .selected_text(ed.pager.clone())
+                                .width(115.0)
+                                .show_ui(ui, |ui| {
+                                    for p in ["none", "huawei", "cisco", "juniper", "mikrotik"] {
+                                        ui.selectable_value(&mut ed.pager, p.to_string(), p);
+                                    }
+                                });
+                            egui::ComboBox::from_id_salt("ed-bs")
+                                .selected_text(if ed.backspace == "bs" {
+                                    "BS (0x08)"
+                                } else {
+                                    "DEL (0x7F)"
+                                })
+                                .width(115.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut ed.backspace,
+                                        "del".to_string(),
+                                        "DEL (0x7F)",
+                                    );
+                                    ui.selectable_value(
+                                        &mut ed.backspace,
+                                        "bs".to_string(),
+                                        "BS (0x08)",
+                                    );
+                                });
                         });
+                        ui.end_row();
+                    });
+
+                    ui.add_space(4.0);
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new("Login script & Notes")
+                            .small()
+                            .strong()
+                            .color(muted()),
+                    )
+                    .id_salt("ed-adv-collapse")
+                    .default_open(!ed.login_script.trim().is_empty() || !ed.notes.trim().is_empty())
+                    .show(ui, |ui| {
                         ui.label(
                             egui::RichText::new(
-                                "A password typed here is saved for this device, so reconnects after a restart do not ask again.",
+                                "Login script (expect): send/sendline/waitfor/sleep",
                             )
                             .small()
                             .color(muted()),
                         );
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label("Pager");
-                        egui::ComboBox::from_id_salt("ed-pager")
-                            .selected_text(ed.pager.clone())
-                            .show_ui(ui, |ui| {
-                                for p in ["none", "huawei", "cisco", "juniper", "mikrotik"] {
-                                    ui.selectable_value(&mut ed.pager, p.to_string(), p);
-                                }
-                            });
+                        ui.add(
+                            egui::TextEdit::multiline(&mut ed.login_script)
+                                .desired_rows(3)
+                                .desired_width(430.0)
+                                .font(FontId::monospace(12.0)),
+                        );
+                        ui.label(egui::RichText::new("Device notes").small().color(muted()));
+                        ui.add(
+                            egui::TextEdit::multiline(&mut ed.notes)
+                                .desired_rows(2)
+                                .desired_width(430.0)
+                                .hint_text("rack, port, circuit ID, maintenance notes…"),
+                        );
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Backspace");
-                        egui::ComboBox::from_id_salt("ed-bs")
-                            .selected_text(ed.backspace.clone())
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut ed.backspace,
-                                    "del".to_string(),
-                                    "DEL (0x7F)",
-                                );
-                                ui.selectable_value(
-                                    &mut ed.backspace,
-                                    "bs".to_string(),
-                                    "BS (0x08)",
-                                );
-                            });
-                    });
-                    ui.label(
-                        egui::RichText::new("Login script (expect): send/sendline/waitfor/sleep")
-                            .small()
-                            .color(muted()),
-                    );
-                    ui.add(
-                        egui::TextEdit::multiline(&mut ed.login_script)
-                            .desired_rows(4)
-                            .desired_width(440.0)
-                            .font(FontId::monospace(12.0)),
-                    );
+
                     if let Some(error) = &ed.error {
-                        ui.colored_label(Color32::from_rgb(224, 108, 117), error);
+                        ui.colored_label(danger(), error);
                     }
-                    ui.horizontal(|ui| {
-                        if ui.button("Save").clicked() {
-                            save = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            close = true;
-                        }
-                        if ed.id.is_some()
-                            && ui
-                                .button(
-                                    egui::RichText::new("Delete…")
-                                        .color(egui::Color32::from_rgb(224, 108, 117)),
-                                )
-                                .clicked()
-                        {
-                            delete = true;
-                        }
-                    });
+                    dialog_footer(
+                        ui,
+                        |ui| {
+                            if ed.id.is_some() && ui.add(danger_ghost_button("Delete…")).clicked()
+                            {
+                                delete = true;
+                            }
+                        },
+                        |ui| {
+                            if ui.add(primary_button("Save")).clicked() {
+                                save = true;
+                            }
+                            if ui.compact("Cancel").clicked() {
+                                close = true;
+                            }
+                        },
+                    );
                 });
             if delete {
                 if let Some(id) = ed.id.as_deref() {
@@ -7396,13 +11044,17 @@ impl App {
             }
         }
 
-        // Import window.
+        // Import / Export CSV window.
         if self.import_open {
             let mut open = true;
-            egui::Window::new("Import devices")
+            let mut close_btn = false;
+            let mut do_import = false;
+            let mut do_export = false;
+            egui::Window::new("Import / Export devices (CSV)")
                 .collapsible(false)
                 .resizable(true)
                 .open(&mut open)
+                .default_width(500.0)
                 .show(&ctx, |ui| {
                     ui.label(
                         egui::RichText::new(
@@ -7417,45 +11069,110 @@ impl App {
                             .desired_width(480.0)
                             .font(FontId::monospace(12.0)),
                     );
-                    if ui.button("Import CSV").clicked() {
-                        self.import_csv();
-                    }
                     if !self.import_msg.is_empty() {
-                        ui.label(egui::RichText::new(&self.import_msg).color(ok()));
+                        ui.label(egui::RichText::new(&self.import_msg).small().color(ok()));
                     }
+                    let has_csv = !self.import_text.trim().is_empty();
+                    dialog_footer(
+                        ui,
+                        |ui| {
+                            if ui.compact("Export current CSV").clicked() {
+                                do_export = true;
+                            }
+                        },
+                        |ui| {
+                            if ui
+                                .add_enabled(has_csv, primary_button("Import CSV"))
+                                .clicked()
+                            {
+                                do_import = true;
+                            }
+                            if ui.compact("Close").clicked() {
+                                close_btn = true;
+                            }
+                        },
+                    );
                 });
-            if !open {
+            if do_export {
+                self.export_devices_csv();
+            }
+            if do_import {
+                self.import_csv();
+            }
+            if !open || close_btn {
                 self.import_open = false;
             }
         }
 
-        // Sessions window: a compact tab/session manager.
+        // Sessions window: full multi-session manager with bulk controls.
         if self.show_sessions {
             let mut open = true;
             let mut focus = None;
             let mut reconnect = None;
             let mut duplicate = None;
+            let mut toggle_log = None;
             let mut close = None;
-            egui::Window::new("Sessions")
+            let mut do_reconnect_all = false;
+            let mut do_close_idle = false;
+            let mut bcast_all: Option<bool> = None;
+            let mut toggle_bcast = None;
+            egui::Window::new("Sessions Manager")
                 .open(&mut open)
+                .collapsible(false)
                 .resizable(true)
-                .default_width(580.0)
+                .default_width(660.0)
+                .default_height(430.0)
                 .show(&ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.sessions_filter)
+                                .hint_text("Filter open sessions…")
+                                .desired_width(180.0),
+                        );
+                        if ui.compact("Reconnect offline").clicked() {
+                            do_reconnect_all = true;
+                        }
+                        if ui.compact("Close idle").clicked() {
+                            do_close_idle = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.compact("Sync None").clicked() {
+                                bcast_all = Some(false);
+                            }
+                            if ui.compact("Sync All").clicked() {
+                                bcast_all = Some(true);
+                            }
+                        });
+                    });
+                    ui.separator();
+                    let needle = self.sessions_filter.trim().to_lowercase();
                     if self.sessions.is_empty() {
-                        ui.label(egui::RichText::new("No open sessions").color(muted()));
+                        empty_state(
+                            ui,
+                            "No open sessions",
+                            "Press Ctrl+T to connect or Ctrl+Shift+T for a local shell.",
+                        );
                     }
                     egui::ScrollArea::vertical()
-                        .max_height(380.0)
+                        .id_salt("sessions-mgr-scroll")
+                        .max_height(360.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             for (index, session) in self.sessions.iter().enumerate() {
+                                if !needle.is_empty()
+                                    && !session.title.to_lowercase().contains(&needle)
+                                    && !session.origin.target().to_lowercase().contains(&needle)
+                                    && !session.origin.protocol().to_lowercase().contains(&needle)
+                                {
+                                    continue;
+                                }
                                 let selected = index == self.active;
                                 let (status, status_color) = if session.opening {
                                     ("Connecting", accent())
                                 } else if session.exited {
-                                    ("Disconnected", muted())
+                                    ("Offline", muted())
                                 } else {
-                                    ("Connected", ok())
+                                    ("Live", ok())
                                 };
                                 let secs = session.connected_at.elapsed().as_secs();
                                 let uptime = format!(
@@ -7466,17 +11183,28 @@ impl App {
                                 );
                                 egui::Frame::NONE
                                     .fill(if selected { card() } else { panel() })
-                                    .stroke(Stroke::new(1.0, border()))
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        session.tab_color.color().unwrap_or_else(border),
+                                    ))
                                     .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .inner_margin(Margin::symmetric(8, 6))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(session.origin.glyph())
-                                                    .monospace()
-                                                    .color(muted()),
-                                            );
+                                            if status_pill(
+                                                ui,
+                                                "B",
+                                                session.broadcast_selected,
+                                                warn(),
+                                                "Include in Sync / Broadcast",
+                                            )
+                                            .clicked()
+                                            {
+                                                toggle_bcast = Some(index);
+                                            }
+                                            status_dot(ui, status_color, 3.0);
+                                            protocol_badge(ui, session.origin.protocol());
                                             if ui
                                                 .selectable_label(
                                                     selected,
@@ -7494,7 +11222,10 @@ impl App {
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
-                                                    if ui.compact("Close").clicked() {
+                                                    if ui
+                                                        .add(danger_ghost_button("Close"))
+                                                        .clicked()
+                                                    {
                                                         close = Some(index);
                                                     }
                                                     if ui
@@ -7506,21 +11237,32 @@ impl App {
                                                     {
                                                         reconnect = Some(index);
                                                     }
-                                                    if ui.compact("Duplicate").clicked() {
+                                                    if ui
+                                                        .compact("Dup")
+                                                        .on_hover_text("Duplicate tab")
+                                                        .clicked()
+                                                    {
                                                         duplicate = Some(index);
+                                                    }
+                                                    if status_pill(
+                                                        ui,
+                                                        "LOG",
+                                                        session.log_path.is_some(),
+                                                        ok(),
+                                                        "Toggle session logging",
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        toggle_log = Some(index);
                                                     }
                                                 },
                                             );
                                         });
                                         ui.horizontal(|ui| {
                                             ui.label(
-                                                egui::RichText::new(session.origin.protocol())
-                                                    .small()
-                                                    .color(muted()),
-                                            );
-                                            ui.label(
                                                 egui::RichText::new(session.origin.target())
                                                     .small()
+                                                    .monospace()
                                                     .color(muted()),
                                             );
                                             ui.with_layout(
@@ -7528,20 +11270,42 @@ impl App {
                                                 |ui| {
                                                     ui.label(
                                                         egui::RichText::new(format!(
-                                                            "{}×{}  {uptime}",
-                                                            session.cols, session.rows
+                                                            "{}×{}  ·  {}  ·  {uptime}",
+                                                            session.cols,
+                                                            session.rows,
+                                                            human_bytes(session.output_bytes)
                                                         ))
                                                         .small()
+                                                        .monospace()
                                                         .color(muted()),
                                                     );
                                                 },
                                             );
                                         });
                                     });
-                                ui.add_space(5.0);
+                                ui.add_space(4.0);
                             }
                         });
                 });
+            if do_reconnect_all {
+                self.reconnect_all_offline();
+            }
+            if do_close_idle {
+                self.close_all_idle();
+            }
+            if let Some(val) = bcast_all {
+                for s in &mut self.sessions {
+                    s.broadcast_selected = val;
+                }
+            }
+            if let Some(index) = toggle_bcast {
+                if let Some(s) = self.sessions.get_mut(index) {
+                    s.broadcast_selected = !s.broadcast_selected;
+                }
+            }
+            if let Some(index) = toggle_log {
+                self.toggle_log_at(index);
+            }
             if let Some(index) = focus {
                 self.focus_tab(index);
             }
@@ -7631,7 +11395,7 @@ impl App {
             }
         }
 
-        // SFTP window.
+        // Upgraded SFTP window with size/permissions/modified, upload, rename, and copy path.
         if self.show_sftp {
             let mut open = true;
             let devs = self.ssh_devices();
@@ -7646,34 +11410,41 @@ impl App {
             let busy = self.sftp_pending.is_some();
             let mut delete: Option<(String, bool)> = None;
             let mut download: Option<String> = None;
-            egui::Window::new("SFTP")
+            let mut copy_path: Option<String> = None;
+            let mut start_rename: Option<(String, String)> = None;
+            let mut commit_rename: Option<(String, String)> = None;
+            egui::Window::new("SFTP Browser")
                 .open(&mut open)
+                .collapsible(false)
                 .resizable(true)
-                .default_width(660.0)
+                .default_width(720.0)
+                .default_height(460.0)
                 .show(&ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Device");
                         let sel = devs
                             .get(self.sftp_session)
                             .map(|d| d.name.clone())
-                            .unwrap_or_default();
+                            .unwrap_or_else(|| "(no SSH devices)".into());
                         egui::ComboBox::from_id_salt("sftp-dev")
                             .selected_text(sel)
+                            .width(170.0)
                             .show_ui(ui, |ui| {
                                 for (i, d) in devs.iter().enumerate() {
                                     ui.selectable_value(&mut self.sftp_session, i, &d.name);
                                 }
                             });
-                        if ui.button("Browse").clicked() {
+                        ui.label("Path");
+                        let p_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.sftp_path).desired_width(230.0),
+                        );
+                        if ui.add(primary_button("Browse")).clicked()
+                            || (p_resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        {
                             self.sftp_browse();
                         }
-                        ui.label("Path");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.sftp_path).desired_width(220.0),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button("Up").clicked() {
+                        if ui.compact("Up").clicked() {
                             self.sftp_path = normalize_path(&self.sftp_path);
                             let p = self.sftp_path.trim_end_matches('/').to_string();
                             self.sftp_path = match p.rfind('/') {
@@ -7682,42 +11453,180 @@ impl App {
                             };
                             self.sftp_browse();
                         }
+                    });
+                    ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.sftp_new)
-                                .hint_text("new folder")
-                                .desired_width(160.0),
+                                .hint_text("new folder name")
+                                .desired_width(145.0),
                         );
-                        if ui.button("+ Folder").clicked() {
+                        if ui.compact("+ Folder").clicked() {
                             self.sftp_mkdir();
                         }
+                        ui.separator();
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.sftp_upload_path)
+                                .hint_text("/local/path/to/upload")
+                                .desired_width(230.0),
+                        );
+                        if ui.compact("Upload").clicked() {
+                            self.sftp_upload();
+                        }
                     });
+                    if let Some(mut ren) = self.sftp_rename.take() {
+                        let mut cancel_ren = false;
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Rename →").small().color(accent()));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut ren.new_name).desired_width(220.0),
+                            );
+                            if ui
+                                .add_enabled(
+                                    !ren.new_name.trim().is_empty(),
+                                    primary_button("Apply"),
+                                )
+                                .clicked()
+                            {
+                                let parent =
+                                    ren.from.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+                                let to = if parent.is_empty() {
+                                    format!("/{}", ren.new_name.trim())
+                                } else {
+                                    format!("{parent}/{}", ren.new_name.trim())
+                                };
+                                commit_rename = Some((ren.from.clone(), to));
+                                cancel_ren = true;
+                            }
+                            if ui.compact("Cancel").clicked() {
+                                cancel_ren = true;
+                            }
+                        });
+                        if !cancel_ren {
+                            self.sftp_rename = Some(ren);
+                        }
+                    }
                     ui.separator();
                     let same_directory =
                         selection_before == (self.sftp_session, self.sftp_path.clone());
                     ui.add_enabled_ui(!busy && same_directory, |ui| {
                         egui::ScrollArea::vertical()
-                            .max_height(340.0)
+                            .id_salt("sftp-entries-scroll")
+                            .max_height(320.0)
+                            .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                for e in &entries {
-                                    ui.horizontal(|ui| {
-                                        ui.label(if e.is_dir { "📁" } else { "📄" });
-                                        let label = e
-                                            .path
-                                            .rsplit('/')
-                                            .next()
-                                            .unwrap_or(&e.name)
-                                            .to_string();
-                                        if ui.selectable_label(false, label).clicked() && e.is_dir {
-                                            self.sftp_path = normalize_path(&e.path);
-                                            self.sftp_browse();
-                                        }
-                                        if !e.is_dir && ui.compact("Download").clicked() {
-                                            download = Some(e.path.clone());
-                                        }
-                                        if ui.compact("Delete").clicked() {
-                                            delete = Some((e.path.clone(), e.is_dir));
-                                        }
-                                    });
+                                if entries.is_empty() {
+                                    empty_state(
+                                        ui,
+                                        if busy {
+                                            "Loading directory…"
+                                        } else {
+                                            "No entries loaded"
+                                        },
+                                        "Click Browse to list files on the selected SSH device.",
+                                    );
+                                } else {
+                                    egui::Grid::new("sftp-table")
+                                        .num_columns(5)
+                                        .striped(true)
+                                        .spacing(Vec2::new(10.0, 3.0))
+                                        .show(ui, |ui| {
+                                            for h in [
+                                                "Name",
+                                                "Size",
+                                                "Permissions",
+                                                "Modified",
+                                                "Actions",
+                                            ] {
+                                                ui.label(
+                                                    egui::RichText::new(h)
+                                                        .small()
+                                                        .strong()
+                                                        .color(muted()),
+                                                );
+                                            }
+                                            ui.end_row();
+                                            for e in &entries {
+                                                let name = e
+                                                    .path
+                                                    .rsplit('/')
+                                                    .next()
+                                                    .unwrap_or(&e.name)
+                                                    .to_string();
+                                                let prefix = if e.is_dir {
+                                                    "📁 "
+                                                } else if e.is_link {
+                                                    "🔗 "
+                                                } else {
+                                                    "📄 "
+                                                };
+                                                if ui
+                                                    .selectable_label(
+                                                        false,
+                                                        format!(
+                                                            "{prefix}{}",
+                                                            truncate_label(&name, 34)
+                                                        ),
+                                                    )
+                                                    .on_hover_text(&e.path)
+                                                    .clicked()
+                                                    && e.is_dir
+                                                {
+                                                    self.sftp_path = normalize_path(&e.path);
+                                                    self.sftp_browse();
+                                                }
+                                                ui.label(
+                                                    egui::RichText::new(if e.is_dir {
+                                                        "—".into()
+                                                    } else {
+                                                        human_bytes(e.size)
+                                                    })
+                                                    .small()
+                                                    .monospace()
+                                                    .color(muted()),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(&e.permissions)
+                                                        .small()
+                                                        .monospace()
+                                                        .color(muted()),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(&e.modified)
+                                                        .small()
+                                                        .color(muted()),
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                                    if !e.is_dir
+                                                        && ui
+                                                            .compact("Get")
+                                                            .on_hover_text("Download to /tmp")
+                                                            .clicked()
+                                                    {
+                                                        download = Some(e.path.clone());
+                                                    }
+                                                    if ui
+                                                        .compact("Ren")
+                                                        .on_hover_text("Rename")
+                                                        .clicked()
+                                                    {
+                                                        start_rename = Some((e.path.clone(), name));
+                                                    }
+                                                    if ui
+                                                        .compact("Path")
+                                                        .on_hover_text("Copy remote path")
+                                                        .clicked()
+                                                    {
+                                                        copy_path = Some(e.path.clone());
+                                                    }
+                                                    if ui.add(danger_ghost_button("Del")).clicked()
+                                                    {
+                                                        delete = Some((e.path.clone(), e.is_dir));
+                                                    }
+                                                });
+                                                ui.end_row();
+                                            }
+                                        });
                                 }
                             });
                     });
@@ -7727,6 +11636,18 @@ impl App {
                 });
             if selection_before != (self.sftp_session, self.sftp_path.clone()) {
                 self.sftp_entries.clear();
+            }
+            if let Some((from, name)) = start_rename {
+                self.sftp_rename = Some(SftpRenameState {
+                    from,
+                    new_name: name,
+                });
+            }
+            if let Some((from, to)) = commit_rename {
+                self.sftp_rename(&from, &to);
+            }
+            if let Some(p) = copy_path {
+                self.copy_to_clipboard(&ctx, p);
             }
             if let Some((path, is_dir)) = delete {
                 self.sftp_remove(&path, is_dir);
@@ -7739,7 +11660,7 @@ impl App {
             }
         }
 
-        // Runbooks window (expect scripts).
+        // Runbooks window (expect scripts) with live step progress.
         if self.show_runbooks {
             let mut open = true;
             let list = self.runbooks.clone();
@@ -7748,18 +11669,33 @@ impl App {
             let mut run = false;
             let mut stop = false;
             let mut save = false;
+            let mut clear_rb = false;
             let active = self
                 .sessions
                 .get(self.active)
                 .map(|session| (session.title.clone(), session.id));
-            let running = active
-                .as_ref()
-                .map(|(_, id)| self.runners.iter().any(|runner| runner.target == *id))
-                .unwrap_or(false);
+            let active_runner = active.as_ref().and_then(|(_, id)| {
+                self.runners
+                    .iter()
+                    .find(|runner| runner.target == *id)
+                    .map(|r| {
+                        let desc = match r.steps.get(r.index) {
+                            Some(Step::Send(s, _)) => format!("send {}", truncate_label(s, 28)),
+                            Some(Step::WaitFor(p, _)) => {
+                                format!("waitfor {}", truncate_label(p, 28))
+                            }
+                            Some(Step::Sleep(ms)) => format!("sleep {ms}ms"),
+                            None => "finishing".into(),
+                        };
+                        (r.index + 1, r.steps.len().max(1), desc)
+                    })
+            });
+            let running = active_runner.is_some();
             egui::Window::new("Runbooks")
                 .open(&mut open)
+                .collapsible(false)
                 .resizable(true)
-                .default_width(560.0)
+                .default_width(580.0)
                 .show(&ctx, |ui| {
                     ui.horizontal(|ui| {
                         if let Some((title, _)) = &active {
@@ -7772,23 +11708,34 @@ impl App {
                             ui.label(
                                 egui::RichText::new("No active session — open a terminal first")
                                     .small()
-                                    .color(Color32::from_rgb(0xE5, 0x70, 0x70)),
+                                    .color(danger()),
                             );
                         }
-                        if running {
-                            ui.label(egui::RichText::new("● script running").small().color(ok()));
+                        if let Some((step, total, desc)) = &active_runner {
+                            pill(ui, &format!("STEP {step}/{total}"), ok());
+                            ui.label(egui::RichText::new(desc).small().monospace().color(muted()));
                         }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.compact("+ New").clicked() {
+                                clear_rb = true;
+                            }
+                        });
                     });
+                    if let Some((step, total, _)) = &active_runner {
+                        let frac = (*step as f32 / *total as f32).clamp(0.0, 1.0);
+                        ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
+                    }
                     ui.label(
                         egui::RichText::new(
-                            "Scripts: send / sendline / waitfor <regex> [ms] / sleep",
+                            "Commands: send · sendline · waitfor <regex> [ms] · sleep <ms>",
                         )
                         .small()
                         .color(muted()),
                     );
                     ui.add_space(2.0);
                     egui::ScrollArea::vertical()
-                        .max_height(120.0)
+                        .id_salt("runbooks-list")
+                        .max_height(125.0)
                         .show(ui, |ui| {
                             for rb in &list {
                                 let selected = self.rb_id.as_deref() == Some(rb.id.as_str());
@@ -7797,17 +11744,18 @@ impl App {
                                 }
                             }
                             if list.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("No runbooks yet")
-                                        .small()
-                                        .color(muted()),
+                                empty_state(
+                                    ui,
+                                    "No runbooks yet",
+                                    "Write an expect script below and click Save.",
                                 );
                             }
                         });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    ui.separator();
+                    form_grid("rb-form", ui, |ui| {
                         ui.label("Name");
-                        ui.add(egui::TextEdit::singleline(&mut self.rb_name).desired_width(240.0));
+                        ui.add(egui::TextEdit::singleline(&mut self.rb_name).desired_width(300.0));
+                        ui.end_row();
                     });
                     ui.add(
                         egui::TextEdit::multiline(&mut self.rb_script)
@@ -7815,28 +11763,40 @@ impl App {
                             .desired_width(f32::INFINITY)
                             .font(FontId::monospace(12.0)),
                     );
-                    ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Save").clicked() {
-                            save = true;
-                        }
-                        if ui.add(primary_button("Run")).clicked() {
-                            run = true;
-                        }
-                        if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
-                            stop = true;
-                        }
-                        if ui.button("Delete").clicked() {
-                            if let Some(id) = &self.rb_id {
-                                delete = Some(id.clone());
-                            }
-                        }
-                    });
                     if !self.rb_msg.is_empty() {
-                        ui.add_space(2.0);
                         ui.label(egui::RichText::new(&self.rb_msg).small().color(muted()));
                     }
+                    dialog_footer(
+                        ui,
+                        |ui| {
+                            if ui
+                                .add_enabled(self.rb_id.is_some(), danger_ghost_button("Delete"))
+                                .clicked()
+                            {
+                                if let Some(id) = &self.rb_id {
+                                    delete = Some(id.clone());
+                                }
+                            }
+                        },
+                        |ui| {
+                            if ui.add(primary_button("Run")).clicked() {
+                                run = true;
+                            }
+                            if ui.add_enabled(running, danger_button("Stop")).clicked() {
+                                stop = true;
+                            }
+                            if ui.compact("Save").clicked() {
+                                save = true;
+                            }
+                        },
+                    );
                 });
+            if clear_rb {
+                self.rb_id = None;
+                self.rb_name.clear();
+                self.rb_script.clear();
+                self.rb_msg.clear();
+            }
             if let Some(rb) = load {
                 self.rb_id = Some(rb.id.clone());
                 self.rb_name = rb.name.clone();
@@ -7887,130 +11847,6 @@ impl App {
             }
         }
 
-        // Subnet calculator window.
-        if self.show_subnet {
-            let mut open = true;
-            egui::Window::new("Subnet calculator")
-                .open(&mut open)
-                .resizable(false)
-                .show(&ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("IP");
-                        ui.add(egui::TextEdit::singleline(&mut self.sub_ip).desired_width(160.0));
-                        ui.label("/");
-                        ui.add(egui::DragValue::new(&mut self.sub_prefix).range(0..=32));
-                    });
-                    if let Some(info) = subnet_calc(&self.sub_ip, self.sub_prefix) {
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new(info).monospace().color(text_c()));
-                    } else {
-                        ui.label(egui::RichText::new("invalid IP").color(muted()));
-                    }
-                });
-            if !open {
-                self.show_subnet = false;
-            }
-        }
-
-        // Ping window.
-        if self.show_ping {
-            let mut open = true;
-            egui::Window::new("Ping")
-                .open(&mut open)
-                .resizable(true)
-                .default_width(520.0)
-                .show(&ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Host");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.ping_host).desired_width(200.0),
-                        );
-                        ui.label("count");
-                        ui.add(egui::DragValue::new(&mut self.ping_count).range(1..=20));
-                        if ui.button("Ping").clicked() {
-                            self.run_ping();
-                        }
-                    });
-                    ui.add_space(4.0);
-                    egui::ScrollArea::vertical()
-                        .max_height(260.0)
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(&self.ping_out)
-                                    .monospace()
-                                    .color(text_c()),
-                            );
-                        });
-                });
-            if !open {
-                self.show_ping = false;
-            }
-        }
-
-        // Traceroute window.
-        if self.show_trace {
-            let mut open = true;
-            egui::Window::new("Traceroute")
-                .open(&mut open)
-                .resizable(true)
-                .default_width(560.0)
-                .show(&ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Host");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.trace_host).desired_width(220.0),
-                        );
-                        if ui.button("Trace").clicked() {
-                            self.run_trace();
-                        }
-                    });
-                    ui.add_space(4.0);
-                    egui::ScrollArea::vertical()
-                        .max_height(280.0)
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(&self.trace_out)
-                                    .monospace()
-                                    .color(text_c()),
-                            );
-                        });
-                });
-            if !open {
-                self.show_trace = false;
-            }
-        }
-
-        // DNS lookup window.
-        if self.show_dns {
-            let mut open = true;
-            egui::Window::new("DNS lookup")
-                .open(&mut open)
-                .resizable(true)
-                .default_width(520.0)
-                .show(&ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Host");
-                        ui.add(egui::TextEdit::singleline(&mut self.dns_host).desired_width(220.0));
-                        if ui.button("Lookup").clicked() {
-                            self.run_dns();
-                        }
-                    });
-                    ui.add_space(4.0);
-                    egui::ScrollArea::vertical()
-                        .max_height(260.0)
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(&self.dns_out)
-                                    .monospace()
-                                    .color(text_c()),
-                            );
-                        });
-                });
-            if !open {
-                self.show_dns = false;
-            }
-        }
-
         // Broadcast targets window.
         if self.show_targets {
             let mut open = true;
@@ -8054,34 +11890,36 @@ impl App {
                 .default_width(460.0)
                 .show(&ctx, |ui| {
                     for (k, v) in [
-                        ("Ctrl + =", "Zoom in"),
-                        ("Ctrl + -", "Zoom out"),
-                        ("Ctrl + 0", "Reset zoom"),
-                        ("Ctrl + ,", "Open settings"),
-                        ("Ctrl + F", "Find in the active terminal"),
+                        (
+                            "Ctrl + K",
+                            "Command Palette (actions, tools, themes, devices)",
+                        ),
                         ("Ctrl + T", "Search and connect"),
                         ("Ctrl + Shift + T", "New local shell"),
-                        ("Ctrl + Tab", "Next tab"),
-                        ("Ctrl + Shift + Tab", "Previous tab"),
+                        (
+                            "Ctrl + F",
+                            "Find in terminal (Enter / Shift+Enter next/prev)",
+                        ),
+                        ("Ctrl + Shift + P", "Toggle command composer"),
+                        (
+                            "Ctrl + Shift + S",
+                            "Toggle live Sync Input (keystroke broadcast)",
+                        ),
+                        ("Ctrl + Shift + B", "Show/hide devices sidebar"),
+                        ("Ctrl + Shift + E", "Manage sessions"),
+                        ("Ctrl + ,", "Open settings"),
+                        ("Ctrl + Tab / Shift+Tab", "Next / previous tab"),
                         ("Ctrl + 1…9", "Jump to a tab"),
                         ("Ctrl + Shift + W", "Close the active tab"),
-                        ("Ctrl + Shift + E", "Manage sessions"),
                         ("Middle-click tab", "Close that tab"),
-                        ("Ctrl + Shift + B", "Show/hide the devices sidebar"),
+                        ("Ctrl + = / - / 0", "Zoom in / out / reset"),
                         ("Ctrl + C", "Copy selection (or ETX if none)"),
+                        ("Ctrl + Shift + C / V", "Copy / Paste"),
                         ("Ctrl + A", "Select all"),
-                        ("Ctrl + V", "Paste"),
-                        ("Ctrl + Shift + C", "Copy selection"),
-                        ("Double-click", "Select + copy a word"),
-                        ("Triple-click", "Select the whole line"),
-                        ("Drag", "Select range (auto-scrolls at the edges)"),
-                        ("Shift + Click", "Extend the selection"),
-                        ("Right-click", "Copy / select all / clear"),
-                        ("Tools → Credentials", "Credential vault"),
-                        ("Mouse wheel", "Scroll terminal history"),
+                        ("Double / Triple click", "Select word / whole line"),
                         ("Shift + Page Up/Down", "Scroll history by a page"),
-                        ("Enter (COMMAND)", "Send to session"),
-                        ("Shift+Enter", "New line in COMMAND"),
+                        ("Enter / Shift+Enter", "Send / newline in Composer"),
+                        ("Alt + ↑ / ↓", "Cycle command composer history"),
                     ] {
                         let mac = cfg!(target_os = "macos");
                         let key = if mac {
@@ -8449,6 +12287,9 @@ impl App {
         }
 
         self.command_library_window(ctx);
+        self.network_toolbox_window(ctx);
+        self.logs_viewer_window(ctx);
+        self.restore_backup_window(ctx);
         self.settings_window(ctx);
         self.credentials_window(ctx);
         self.credential_delete_dialog(ctx);
@@ -8456,6 +12297,10 @@ impl App {
         self.export_backup_window(ctx);
         self.folder_picker_window(ctx);
         self.connect_palette(ctx);
+        self.command_palette_window(ctx);
+        self.template_prompt_window(ctx);
+        self.risk_confirm_window(ctx);
+        self.paste_confirm_window(ctx);
         self.draw_toast(ctx);
         if ctx.input(|i| i.is_scrolling()) {
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -9701,6 +13546,9 @@ mod tests {
                     hover: None,
                     rules: &[("ALERT".into(), [200, 150, 100], true)],
                     search: "",
+                    search_case: false,
+                    search_regex: false,
+                    search_active_line: None,
                 },
             );
         });
@@ -9979,6 +13827,9 @@ mod tests {
                     hover: None,
                     rules: &[],
                     search: "",
+                    search_case: false,
+                    search_regex: false,
+                    search_active_line: None,
                 },
             );
         });
@@ -10089,6 +13940,9 @@ mod tests {
                     hover: None,
                     rules: &[],
                     search: "",
+                    search_case: false,
+                    search_regex: false,
+                    search_active_line: None,
                 },
             );
         });
@@ -10421,7 +14275,8 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run_ui(input(vec![]), |ui| app.show(ui));
-        let pos = Pos2::new(35.0, 63.0);
+        let tab_y = metrics().menubar_h + metrics().tabbar_h * 0.5;
+        let pos = Pos2::new(35.0, tab_y);
         for pressed in [true, false] {
             let _ = ctx.run_ui(
                 input(vec![
@@ -10445,9 +14300,9 @@ mod tests {
                 pressed: true,
                 modifiers: egui::Modifiers::NONE,
             }],
-            vec![egui::Event::PointerMoved(Pos2::new(190.0, 63.0))],
+            vec![egui::Event::PointerMoved(Pos2::new(190.0, tab_y))],
             vec![egui::Event::PointerButton {
-                pos: Pos2::new(190.0, 63.0),
+                pos: Pos2::new(190.0, tab_y),
                 button: egui::PointerButton::Primary,
                 pressed: false,
                 modifiers: egui::Modifiers::NONE,
@@ -11862,5 +15717,275 @@ mod tests {
         let ov = Some(serde_json::json!({ "pager": "custom", "pagerCommand": "foo bar" }));
         assert_eq!(pager_command(&ov).as_deref(), Some("foo bar"));
         assert!(pager_command(&None).is_none());
+    }
+
+    #[test]
+    fn ctrl_k_opens_command_palette_and_filters_actions() {
+        let mut app = test_app();
+        app.fonts_ready = true;
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+            modifiers: egui::Modifiers::CTRL,
+            events: vec![egui::Event::Key {
+                key: egui::Key::K,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| app.show(ui));
+        assert!(app.command_palette.is_some());
+        let matches = app.command_palette_entries("iso net");
+        assert!(matches.iter().any(|e| matches!(
+            e.action,
+            command_palette::PaletteAction::OpenToolbox(net_tools::ToolTab::IsoNet)
+        )));
+    }
+
+    #[test]
+    fn favorites_and_protocol_filters_narrow_device_list() {
+        let mut app = test_app();
+        let ssh = saved_ssh(&app.db, "PE-JKT-01", None);
+        let mut tel_input: SavedSessionInput = serde_json::from_value(serde_json::json!({
+            "name": "SW-LAB-01", "host": "10.0.0.2", "protocol": "telnet", "port": 23
+        }))
+        .unwrap();
+        tel_input.is_favorite = true;
+        let _tel = app.db.upsert_session(&tel_input).unwrap();
+        app.refresh_devices();
+        assert_eq!(app.device_indices.len(), 2);
+
+        app.protocol_filter = ProtocolFilter::Telnet;
+        app.refilter_devices();
+        assert_eq!(app.device_indices.len(), 1);
+        assert_eq!(app.devices[app.device_indices[0]].name, "SW-LAB-01");
+
+        app.protocol_filter = ProtocolFilter::All;
+        app.sidebar_tab = SidebarTab::Favorites;
+        app.refilter_devices();
+        assert_eq!(app.device_indices.len(), 1);
+        assert_eq!(app.devices[app.device_indices[0]].name, "SW-LAB-01");
+
+        let ssh_idx = app.devices.iter().position(|d| d.id == ssh.id).unwrap();
+        app.toggle_favorite(ssh_idx);
+        app.refilter_devices();
+        assert_eq!(app.device_indices.len(), 2);
+    }
+
+    #[test]
+    fn search_match_lines_supports_case_and_regex() {
+        let (mut session, _writes) = test_session(std::io::empty());
+        session.processor.advance(
+            &mut session.term,
+            b"BGP peer 10.0.0.1 Established\r\nbgp peer 10.0.0.2 Idle\r\n",
+        );
+        let insensitive = session.search_match_lines("bgp", false, false);
+        assert_eq!(insensitive.len(), 2);
+        let sensitive = session.search_match_lines("BGP", true, false);
+        assert_eq!(sensitive.len(), 1);
+        let regex_hits = session.search_match_lines(r"10\.0\.0\.[12]", false, true);
+        assert_eq!(regex_hits.len(), 2);
+    }
+
+    #[test]
+    fn command_template_prompt_and_high_risk_confirmation() {
+        let mut app = test_app();
+        let (session, writes) = test_session(std::io::empty());
+        app.sessions.push(session);
+        let templated = Command {
+            id: "1".into(),
+            group_id: None,
+            name: "Ping peer".into(),
+            content: "ping {{ip}} count {{n}}".into(),
+            vendor_profile: None,
+            execute_mode: "send".into(),
+            risk_level: "low".into(),
+            variables: serde_json::json!({}),
+            tags: vec![],
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        app.trigger_saved_command(&templated);
+        assert!(app.template_prompt.is_some());
+        assert_eq!(
+            app.template_prompt.as_ref().unwrap().variables,
+            vec!["ip", "n"]
+        );
+
+        let risky = Command {
+            id: "2".into(),
+            group_id: None,
+            name: "Reload router".into(),
+            content: "request system reboot".into(),
+            vendor_profile: None,
+            execute_mode: "send".into(),
+            risk_level: "high".into(),
+            variables: serde_json::json!({}),
+            tags: vec![],
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        app.trigger_saved_command(&risky);
+        assert!(app.risk_confirm.is_some());
+        assert!(writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ui_density_survives_settings_save_and_reload() {
+        let mut app = test_app();
+        app.ui_settings.density = UiDensity::Standard;
+        app.save_ui_settings();
+        app.ui_settings.density = UiDensity::Compact;
+        app.load_ui_settings();
+        assert_eq!(app.ui_settings.density, UiDensity::Standard);
+    }
+
+    #[test]
+    fn composer_history_cycles_without_panicking() {
+        let mut app = test_app();
+        app.push_command_history("show bgp summary");
+        app.push_command_history("show isis adjacency");
+        app.navigate_command_history(true);
+        assert_eq!(app.command, "show isis adjacency");
+        app.navigate_command_history(true);
+        assert_eq!(app.command, "show bgp summary");
+        app.navigate_command_history(false);
+        assert_eq!(app.command, "show isis adjacency");
+        app.navigate_command_history(false);
+        assert!(app.command.is_empty());
+    }
+
+    #[test]
+    fn sync_input_mirrors_keystrokes_to_selected_sessions() {
+        let mut app = test_app();
+        let (mut a, wa) = test_session(std::io::empty());
+        let (mut b, wb) = test_session(std::io::empty());
+        let (mut c, wc) = test_session(std::io::empty());
+        a.broadcast_selected = true;
+        b.broadcast_selected = true;
+        c.broadcast_selected = false;
+        app.sessions.extend([a, b, c]);
+        app.active = 0;
+
+        app.sync_input = false;
+        app.write_terminal_input(0, b"a");
+        assert_eq!(*wa.lock().unwrap(), b"a");
+        assert!(wb.lock().unwrap().is_empty());
+
+        app.sync_input = true;
+        app.write_terminal_input(0, b"show ver\r");
+        assert_eq!(*wa.lock().unwrap(), b"ashow ver\r");
+        assert_eq!(*wb.lock().unwrap(), b"show ver\r");
+        assert!(wc.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tab_color_auto_detects_environment_tags() {
+        assert_eq!(TabColor::from_tags(&["prod".into()]), TabColor::Red);
+        assert_eq!(TabColor::from_tags(&["core".into()]), TabColor::Blue);
+        assert_eq!(TabColor::from_tags(&["lab".into()]), TabColor::Green);
+        assert_eq!(TabColor::from_tags(&["staging".into()]), TabColor::Amber);
+        assert_eq!(TabColor::from_tags(&["edge".into()]), TabColor::Purple);
+        assert_eq!(TabColor::from_tags(&["misc".into()]), TabColor::None);
+    }
+
+    #[test]
+    fn folder_connect_all_opens_nested_devices_and_optionally_grid() {
+        let mut app = test_app();
+        let root = app
+            .db
+            .upsert_folder(&FolderInput {
+                id: None,
+                parent_id: None,
+                name: "Jakarta".into(),
+                sort_order: None,
+            })
+            .unwrap();
+        let sub = app
+            .db
+            .upsert_folder(&FolderInput {
+                id: None,
+                parent_id: Some(root.id.clone()),
+                name: "Core".into(),
+                sort_order: None,
+            })
+            .unwrap();
+        for (name, fid) in [("PE-01", root.id.clone()), ("PE-02", sub.id.clone())] {
+            let input: SavedSessionInput = serde_json::from_value(serde_json::json!({
+                "name": name, "host": "10.0.0.1", "protocol": "ssh", "port": 22, "folderId": fid
+            }))
+            .unwrap();
+            app.db.upsert_session(&input).unwrap();
+        }
+        app.refresh_folders();
+        app.refresh_devices();
+        app.connect_folder(&root.id, true);
+        assert_eq!(app.sessions.len(), 2);
+        assert!(app.grid);
+    }
+
+    #[test]
+    fn extract_network_target_parses_ipv4_ipv6_cidr_and_hostnames() {
+        assert_eq!(
+            extract_network_target("10.255.0.1/30,"),
+            Some(("10.255.0.1".into(), Some(30), false))
+        );
+        assert_eq!(
+            extract_network_target("2001:db8::1/64"),
+            Some(("2001:db8::1".into(), Some(64), true))
+        );
+        assert_eq!(
+            extract_network_target("pe-jkt-01.core.net"),
+            Some(("pe-jkt-01.core.net".into(), None, false))
+        );
+        assert!(extract_network_target("just-a-word").is_none());
+    }
+
+    #[test]
+    fn multiline_paste_detection_ignores_single_line() {
+        assert!(!is_multiline_paste("show bgp summary\n"));
+        assert!(!is_multiline_paste("single line"));
+        assert!(is_multiline_paste(
+            "configure\nset system host-name pe-01\n"
+        ));
+    }
+
+    #[test]
+    fn rich_workspace_saves_and_restores_layout_mode_and_ratio() {
+        let mut app = test_app();
+        app.split = true;
+        app.split_dir = SplitDirection::Horizontal;
+        app.split_ratio = 0.65;
+        app.ws_name = "Core Split".into();
+        app.save_workspace();
+        let saved = app
+            .workspaces
+            .first()
+            .expect("saved workspace")
+            .layout
+            .clone();
+        app.split = false;
+        app.split_ratio = 0.5;
+        app.restore_workspace(&saved);
+        assert!(app.split);
+        assert_eq!(app.split_dir, SplitDirection::Horizontal);
+        assert!((app.split_ratio - 0.65).abs() < 0.01);
+    }
+
+    #[test]
+    fn unread_activity_tracks_background_output_and_clears_on_focus() {
+        let mut app = test_app();
+        let (a, _) = test_session(std::io::empty());
+        let (mut b, _) = test_session(std::io::empty());
+        b.unread_activity = true;
+        app.sessions.extend([a, b]);
+        app.active = 0;
+        assert!(app.sessions[1].unread_activity);
+        app.focus_tab(1);
+        assert_eq!(app.active, 1);
+        assert!(!app.sessions[1].unread_activity);
     }
 }

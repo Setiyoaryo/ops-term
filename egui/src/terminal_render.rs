@@ -4,6 +4,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::Flags;
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Vec2};
+use regex::Regex;
 
 pub struct Paint<'a> {
     pub origin: Pos2,
@@ -14,6 +15,60 @@ pub struct Paint<'a> {
     pub hover: Option<(Point, Point)>,
     pub rules: &'a [(String, [u8; 3], bool)],
     pub search: &'a str,
+    pub search_case: bool,
+    pub search_regex: bool,
+    pub search_active_line: Option<i32>,
+}
+
+/// Find character-column match spans on a single line for plain or regex queries.
+pub fn find_line_spans(
+    text: &str,
+    query: &str,
+    case_sensitive: bool,
+    use_regex: bool,
+) -> Vec<(usize, usize)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    if use_regex {
+        let pattern = if case_sensitive {
+            query.to_string()
+        } else {
+            format!("(?i){query}")
+        };
+        let Ok(re) = Regex::new(&pattern) else {
+            return Vec::new();
+        };
+        return re
+            .find_iter(text)
+            .filter(|m| m.end() > m.start())
+            .map(|m| {
+                let start = text[..m.start()].chars().count();
+                let len = text[m.start()..m.end()].chars().count();
+                (start, start + len.saturating_sub(1))
+            })
+            .collect();
+    }
+    if case_sensitive {
+        text.match_indices(query)
+            .map(|(byte_start, matched)| {
+                let start = text[..byte_start].chars().count();
+                let len = matched.chars().count();
+                (start, start + len.saturating_sub(1))
+            })
+            .collect()
+    } else {
+        let lower_text = text.to_lowercase();
+        let lower_query = query.to_lowercase();
+        lower_text
+            .match_indices(&lower_query)
+            .map(|(byte_start, matched)| {
+                let start = lower_text[..byte_start].chars().count();
+                let len = matched.chars().count();
+                (start, start + len.saturating_sub(1))
+            })
+            .collect()
+    }
 }
 
 fn text_run(
@@ -78,16 +133,18 @@ pub fn paint(ui: &egui::Ui, session: &Session, opts: Paint<'_>) {
         }
         let text: String = row.iter().map(|(_, c)| c.c).collect();
         let mut marks = line_highlights(&text, opts.rules);
-        if !opts.search.is_empty() {
-            let lower = text.to_lowercase();
-            let query = opts.search.to_lowercase();
-            for (start, _) in lower.match_indices(&query) {
-                marks.push((
-                    start,
-                    start + query.len().saturating_sub(1),
-                    Color32::from_rgb(229, 192, 123),
-                ));
-            }
+        let search_spans = find_line_spans(&text, opts.search, opts.search_case, opts.search_regex);
+        let is_active_search_line = opts.search_active_line == Some(line.0);
+        for &(start, end) in &search_spans {
+            marks.push((
+                start,
+                end,
+                if is_active_search_line {
+                    theme.bg
+                } else {
+                    theme.warn
+                },
+            ));
         }
         let mut foreground = Color32::TRANSPARENT;
         let mut run_start = 0;
@@ -104,9 +161,16 @@ pub fn paint(ui: &egui::Ui, session: &Session, opts: Paint<'_>) {
                 (point.line.0, col) >= (a.line.0, a.column.0)
                     && (point.line.0, col) <= (b.line.0, b.column.0)
             });
+            let in_search = search_spans
+                .iter()
+                .any(|&(start, end)| col >= start && col <= end);
             let inverse = cell.flags.contains(Flags::INVERSE);
             let background = if selected {
                 Color32::from_rgb(0x2F, 0x3E, 0x52)
+            } else if in_search && is_active_search_line {
+                theme.accent
+            } else if in_search {
+                Color32::from_rgba_unmultiplied(theme.warn.r(), theme.warn.g(), theme.warn.b(), 58)
             } else if hovered {
                 let a = theme.accent;
                 Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), 46)
@@ -128,7 +192,7 @@ pub fn paint(ui: &egui::Ui, session: &Session, opts: Paint<'_>) {
             // Reverse video (SGR 7) is how ncurses draws the selected row in
             // ncdu/htop/mc. Ignoring it makes the cursor look frozen even when
             // the keys are delivered correctly.
-            let mut color = if inverse && !selected && !hovered {
+            let mut color = if inverse && !selected && !hovered && !in_search {
                 opts.colors.resolve(cell.bg, true)
             } else {
                 opts.colors.resolve(cell.fg, false)

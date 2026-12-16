@@ -45,7 +45,7 @@ def main():
                 time.sleep(.05)
             time.sleep(.7)
             run('xdotool', 'mousemove', '--window', window, '500', '500', 'mousedown', '1')
-            run('xdotool', 'mousemove', '--window', window, '400', '75')
+            run('xdotool', 'mousemove', '--window', window, '400', '50')
             time.sleep(3)
             run('xdotool', 'mouseup', '1')
             run('xdotool', 'key', 'ctrl+shift+c')

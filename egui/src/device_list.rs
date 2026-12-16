@@ -1,13 +1,15 @@
-//! Virtualized device rows and the folder-aware device tree.
-use super::{accent, border, card, muted, text_c};
-use eframe::egui::{self, Color32, FontId, Pos2, Rect, Vec2};
+//! Virtualized compact device rows and the folder-aware device tree.
+use super::ui_kit::{
+    accent, border, card, metrics, muted, ok, protocol_color, surface_hover, text_c, tint, warn,
+};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke, Vec2};
 use opsterm_core::domain::{Folder, SavedSession};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 fn label(ui: &egui::Ui, rect: Rect, text: &str, size: f32, color: Color32) {
     let mut job =
         egui::text::LayoutJob::simple_singleline(text.into(), FontId::proportional(size), color);
-    job.wrap.max_width = rect.width();
+    job.wrap.max_width = rect.width().max(10.0);
     job.wrap.max_rows = 1;
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     let pos = Pos2::new(rect.left(), rect.center().y - galley.size().y / 2.0);
@@ -21,12 +23,16 @@ pub enum Action {
     OpenNew(usize),
     Edit(usize),
     Delete(usize),
+    ToggleFavorite(usize),
     PickFolder(usize),
+    ConnectFolder(String),
+    ConnectFolderGrid(String),
     NewSubfolder(String),
     RenameFolder(String),
     DeleteFolder(String),
 }
 
+#[cfg(test)]
 pub fn show(
     ui: &mut egui::Ui,
     devices: &[SavedSession],
@@ -34,15 +40,37 @@ pub fn show(
     active: Option<&str>,
     folder_choices: &[FolderChoice],
 ) -> Option<Action> {
+    show_with_live(
+        ui,
+        devices,
+        indices,
+        active,
+        &HashSet::new(),
+        folder_choices,
+    )
+}
+
+pub fn show_with_live(
+    ui: &mut egui::Ui,
+    devices: &[SavedSession],
+    indices: &[usize],
+    active: Option<&str>,
+    live_ids: &HashSet<&str>,
+    folder_choices: &[FolderChoice],
+) -> Option<Action> {
     let mut action = None;
+    let row_h = metrics().device_row_h;
     egui::ScrollArea::vertical()
         .id_salt("device-list")
         .auto_shrink([false, false])
-        .show_rows(ui, 52.0, indices.len(), |ui, range| {
+        .show_rows(ui, row_h, indices.len(), |ui, range| {
             for row_index in range {
                 let index = indices[row_index];
-                let selected = active == Some(devices[index].id.as_str());
-                if let Some(next) = row(ui, index, &devices[index], selected, folder_choices) {
+                let id = devices[index].id.as_str();
+                let selected = active == Some(id);
+                let live = live_ids.contains(id);
+                if let Some(next) = row(ui, index, &devices[index], selected, live, folder_choices)
+                {
                     action = Some(next);
                 }
             }
@@ -55,50 +83,162 @@ pub fn row(
     index: usize,
     device: &SavedSession,
     selected: bool,
+    live: bool,
     folder_choices: &[FolderChoice],
 ) -> Option<Action> {
     let mut action = None;
+    let row_h = metrics().device_row_h;
     let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), egui::Sense::click());
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), egui::Sense::click());
     if selected || response.hovered() {
-        ui.painter().rect_filled(
-            rect,
-            4.0,
-            if selected {
-                card()
-            } else {
-                Color32::from_rgb(0x1C, 0x1C, 0x1C)
-            },
-        );
+        ui.painter()
+            .rect_filled(rect, 4.0, if selected { card() } else { surface_hover() });
     }
     if selected {
         ui.painter().rect_filled(
-            Rect::from_min_size(rect.min + Vec2::new(0.0, 9.0), Vec2::new(2.0, 34.0)),
-            1.0,
+            Rect::from_min_size(rect.min + Vec2::new(0.0, 5.0), Vec2::new(2.5, row_h - 10.0)),
+            1.5,
             accent(),
         );
+    } else if live {
+        ui.painter()
+            .circle_filled(Pos2::new(rect.left() + 5.0, rect.top() + 11.5), 2.5, ok());
     }
+
+    let right_reserve = if selected || response.hovered() {
+        56.0
+    } else if device.is_favorite {
+        48.0
+    } else {
+        36.0
+    };
+    let name_top = if row_h <= 40.0 { 3.0 } else { 5.0 };
+    let name_h = if row_h <= 40.0 { 17.0 } else { 20.0 };
+    let detail_top = if row_h <= 40.0 { 20.0 } else { 25.0 };
+    let detail_h = if row_h <= 40.0 { 15.0 } else { 17.0 };
+
     let name_rect = Rect::from_min_size(
-        rect.min + Vec2::new(10.0, 5.0),
-        Vec2::new((rect.width() - 57.0).max(30.0), 22.0),
+        rect.min + Vec2::new(10.0, name_top),
+        Vec2::new((rect.width() - right_reserve - 10.0).max(30.0), name_h),
     );
-    label(ui, name_rect, &device.name, 14.5, text_c());
-    let detail = if device.protocol == "local" {
+    label(
+        ui,
+        name_rect,
+        &device.name,
+        if row_h <= 40.0 { 12.8 } else { 13.8 },
+        text_c(),
+    );
+
+    let mut detail = if device.protocol == "local" {
         "Local shell".to_string()
+    } else if let Some(user) = device.username.as_deref().filter(|u| !u.is_empty()) {
+        format!("{user}@{}", device.host)
     } else {
         device.host.clone()
     };
+    if !device.tags.is_empty() {
+        detail.push_str("  #");
+        detail.push_str(&device.tags.join(" #"));
+    }
     label(
         ui,
         Rect::from_min_size(
-            rect.min + Vec2::new(10.0, 28.0),
-            Vec2::new((rect.width() - 50.0).max(30.0), 18.0),
+            rect.min + Vec2::new(10.0, detail_top),
+            Vec2::new((rect.width() - right_reserve - 6.0).max(30.0), detail_h),
         ),
         &detail,
-        13.0,
+        if row_h <= 40.0 { 11.0 } else { 12.0 },
         muted(),
     );
-    if response.clicked() {
+
+    // Compact protocol pill on the right when not hovering, or favorite star + Edit on hover.
+    if !(selected || response.hovered()) {
+        let proto_text = match device.protocol.as_str() {
+            "ssh" => "SSH",
+            "telnet" => "TEL",
+            "serial" => "COM",
+            "local" => "SH",
+            _ => "NET",
+        };
+        let pcolor = protocol_color(&device.protocol);
+        let badge_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - 32.0, rect.top() + (row_h - 16.0) * 0.5),
+            Vec2::new(28.0, 16.0),
+        );
+        ui.painter().rect_filled(badge_rect, 3.0, tint(pcolor, 26));
+        ui.painter().rect_stroke(
+            badge_rect,
+            3.0,
+            Stroke::new(0.7, tint(pcolor, 90)),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            proto_text,
+            FontId::monospace(9.5),
+            pcolor,
+        );
+        if device.is_favorite {
+            ui.painter().text(
+                Pos2::new(badge_rect.left() - 8.0, rect.center().y),
+                Align2::CENTER_CENTER,
+                "★",
+                FontId::proportional(11.0),
+                warn(),
+            );
+        }
+    } else {
+        // Favorite star button + compact Edit button.
+        let fav_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - 56.0, rect.top() + (row_h - 20.0) * 0.5),
+            Vec2::new(18.0, 20.0),
+        );
+        let fav_resp = ui.interact(
+            fav_rect,
+            ui.make_persistent_id(("dev-fav", &device.id)),
+            egui::Sense::click(),
+        );
+        ui.painter().text(
+            fav_rect.center(),
+            Align2::CENTER_CENTER,
+            if device.is_favorite { "★" } else { "☆" },
+            FontId::proportional(12.0),
+            if device.is_favorite || fav_resp.hovered() {
+                warn()
+            } else {
+                muted()
+            },
+        );
+        if fav_resp
+            .on_hover_text(if device.is_favorite {
+                "Remove from favorites"
+            } else {
+                "Pin to favorites"
+            })
+            .clicked()
+        {
+            action = Some(Action::ToggleFavorite(index));
+        }
+
+        let edit_resp = ui.place(
+            Rect::from_min_size(
+                Pos2::new(rect.right() - 36.0, rect.top() + (row_h - 20.0) * 0.5),
+                Vec2::new(33.0, 20.0),
+            ),
+            egui::Button::new(
+                egui::RichText::new("Edit")
+                    .font(FontId::proportional(10.5))
+                    .color(muted()),
+            )
+            .frame(false),
+        );
+        if edit_resp.clicked() {
+            action = Some(Action::Edit(index));
+        }
+    }
+
+    if response.clicked() && action.is_none() {
         action = Some(Action::Activate(index));
     }
     response.context_menu(|ui| {
@@ -106,45 +246,34 @@ pub fn row(
             action = Some(Action::OpenNew(index));
             ui.close();
         }
-        if ui.button("Edit device").clicked() {
-            action = Some(Action::Edit(index));
+        if ui
+            .button(if device.is_favorite {
+                "Unpin favorite"
+            } else {
+                "Pin to favorites"
+            })
+            .clicked()
+        {
+            action = Some(Action::ToggleFavorite(index));
             ui.close();
         }
-        if ui.button("Delete device…").clicked() {
-            action = Some(Action::Delete(index));
+        if ui.button("Edit device…").clicked() {
+            action = Some(Action::Edit(index));
             ui.close();
         }
         if !folder_choices.is_empty() && ui.button("Move to folder…").clicked() {
             action = Some(Action::PickFolder(index));
             ui.close();
         }
+        ui.separator();
+        if ui.button("Delete device…").clicked() {
+            action = Some(Action::Delete(index));
+            ui.close();
+        }
     });
-    let edit = if selected || response.hovered() {
-        Some(
-            ui.place(
-                Rect::from_min_size(
-                    Pos2::new(rect.right() - 43.0, rect.top() + 12.0),
-                    Vec2::new(39.0, 26.0),
-                ),
-                egui::Button::new(
-                    egui::RichText::new("Edit")
-                        .font(FontId::proportional(11.5))
-                        .color(muted()),
-                )
-                .frame(false),
-            ),
-        )
-    } else {
-        None
-    };
-    if edit.is_some_and(|edit| edit.clicked()) {
-        action = Some(Action::Edit(index));
-    }
-    ui.painter().hline(
-        rect.x_range(),
-        rect.bottom(),
-        egui::Stroke::new(0.5, border()),
-    );
+
+    ui.painter()
+        .hline(rect.x_range(), rect.bottom(), Stroke::new(0.5, border()));
     action
 }
 
@@ -154,6 +283,7 @@ pub fn show_tree(
     indices: &[usize],
     folders: &[Folder],
     active: Option<&str>,
+    live_ids: &HashSet<&str>,
     folder_choices: &[FolderChoice],
 ) -> Option<Action> {
     let mut action = None;
@@ -186,6 +316,7 @@ pub fn show_tree(
                     &child_folders,
                     &child_devices,
                     active,
+                    live_ids,
                     folder_choices,
                 ) {
                     action = Some(next);
@@ -193,11 +324,13 @@ pub fn show_tree(
             }
             for index in root_devices {
                 let device = &devices[index];
+                let id = device.id.as_str();
                 if let Some(next) = row(
                     ui,
                     index,
                     device,
-                    active == Some(device.id.as_str()),
+                    active == Some(id),
+                    live_ids.contains(id),
                     folder_choices,
                 ) {
                     action = Some(next);
@@ -216,6 +349,7 @@ fn folder_node(
     child_folders: &HashMap<Option<String>, Vec<&Folder>>,
     child_devices: &HashMap<Option<String>, Vec<usize>>,
     active: Option<&str>,
+    live_ids: &HashSet<&str>,
     folder_choices: &[FolderChoice],
 ) -> Option<Action> {
     let mut action = None;
@@ -231,7 +365,7 @@ fn folder_node(
     let title = format!("{}  ({count})", folder.name);
     let response = egui::CollapsingHeader::new(
         egui::RichText::new(title)
-            .size(14.0)
+            .size(12.5)
             .strong()
             .color(text_c()),
     )
@@ -247,6 +381,7 @@ fn folder_node(
                 child_folders,
                 child_devices,
                 active,
+                live_ids,
                 folder_choices,
             ) {
                 action = Some(next);
@@ -254,11 +389,13 @@ fn folder_node(
         }
         for index in device_indices {
             let device = &devices[index];
+            let id = device.id.as_str();
             if let Some(next) = row(
                 ui,
                 index,
                 device,
-                active == Some(device.id.as_str()),
+                active == Some(id),
+                live_ids.contains(id),
                 folder_choices,
             ) {
                 action = Some(next);
@@ -266,6 +403,24 @@ fn folder_node(
         }
     });
     response.header_response.context_menu(|ui| {
+        if count > 0 {
+            if ui
+                .button(format!("Connect all ({count} devices)"))
+                .clicked()
+            {
+                action = Some(Action::ConnectFolder(folder.id.clone()));
+                ui.close();
+            }
+            if count >= 2
+                && ui
+                    .button(format!("Connect all in Grid ({count})"))
+                    .clicked()
+            {
+                action = Some(Action::ConnectFolderGrid(folder.id.clone()));
+                ui.close();
+            }
+            ui.separator();
+        }
         if ui.button("New subfolder").clicked() {
             action = Some(Action::NewSubfolder(folder.id.clone()));
             ui.close();
@@ -274,6 +429,7 @@ fn folder_node(
             action = Some(Action::RenameFolder(folder.id.clone()));
             ui.close();
         }
+        ui.separator();
         if ui.button("Delete folder").clicked() {
             action = Some(Action::DeleteFolder(folder.id.clone()));
             ui.close();
