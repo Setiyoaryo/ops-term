@@ -130,11 +130,11 @@ def main():
                     run('xdotool', 'windowraise', window)
                     run('xdotool', 'mousemove', '--window', window, str(x), str(y), 'click', '1')
                     time.sleep(.3)
-                click(340, 22)  # Help
-                click(400, 53)  # Check for updates
+                click(326, 17)  # Help
+                click(372, 48)  # Check for updates
                 time.sleep(4)
                 run('import', '-window', window, str(args.output/f'{case}-checked.png'))
-                click(76, 245 if case == 'known' else 270)  # Restart now / Install update
+                click(68, 215 if case == 'known' else 232)  # Restart now / Install update
                 if case == 'known':
                     # Restart is the actual action here; an erroneous second install
                     # leaves the old process alive and fails this assertion.

@@ -15988,4 +15988,84 @@ mod tests {
         assert_eq!(app.active, 1);
         assert!(!app.sessions[1].unread_activity);
     }
+
+    #[test]
+    fn smoke_native_update_coordinates_hit_help_and_update_buttons() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        app.install_selected_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0));
+        let run_frame = |app: &mut App, events: Vec<egui::Event>| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.show(ui),
+            )
+        };
+        let find_text = |out: &egui::FullOutput, needle: &str| -> Option<Rect> {
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == needle => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                _ => None,
+            })
+        };
+        let _ = run_frame(&mut app, vec![]);
+        let out = run_frame(&mut app, vec![]);
+        let help_rect = find_text(&out, "Help").expect("Help menu");
+
+        // Click Help to open menu
+        let hp = help_rect.center();
+        for pressed in [true, false] {
+            let _ = run_frame(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(hp),
+                    egui::Event::PointerButton {
+                        pos: hp,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let out_menu = run_frame(&mut app, vec![]);
+        let check_rect = find_text(&out_menu, "Check for updates…").expect("Check for updates");
+
+        // Now show Software update window in both `known` and `unknown` states
+        let sample_avail = update::Available {
+            version: semver::Version::parse("0.1.25").unwrap(),
+            notes: String::new(),
+            asset_key: "linux-x86_64".into(),
+            asset: update::Asset {
+                url: "file:///tmp/x".into(),
+                size: 12_000_000,
+                sha256: "0".repeat(64),
+                signature: "sig".into(),
+            },
+            rebuilt: true,
+            installed_path: None,
+        };
+        app.updater.show = true;
+        app.updater.message = "Update already installed. Restart OpsTerm to use it.".into();
+        app.updater.available = Some(sample_avail.clone());
+        app.updater.installed = Some(std::path::PathBuf::from("/tmp/opsterm-known"));
+        let _ = run_frame(&mut app, vec![]);
+        let out_known = run_frame(&mut app, vec![]);
+        let restart_rect = find_text(&out_known, "Restart now").expect("Restart now");
+
+        app.updater.installed = None;
+        app.updater.message = "Update v0.1.25 is available.".into();
+        let _ = run_frame(&mut app, vec![]);
+        let out_unknown = run_frame(&mut app, vec![]);
+        let install_rect = find_text(&out_unknown, "Install update").expect("Install update");
+        assert!(help_rect.expand(6.0).contains(Pos2::new(326.0, 17.0)));
+        assert!(check_rect.expand(6.0).contains(Pos2::new(372.0, 48.0)));
+        assert!(restart_rect.expand(6.0).contains(Pos2::new(68.0, 215.0)));
+        assert!(install_rect.expand(6.0).contains(Pos2::new(68.0, 232.0)));
+    }
 }
