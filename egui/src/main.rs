@@ -425,6 +425,16 @@ impl Session {
         (start, end)
     }
 
+    /// Word under the pointer for hover feedback, or `None` over blank space.
+    fn hover_word(&self, line: i32, column: usize) -> Option<(usize, usize)> {
+        let chars = self.row_text(line);
+        let ch = *chars.get(column)?;
+        if ch.is_whitespace() || ch == '\0' || "()[]{}\"'`,;".contains(ch) {
+            return None;
+        }
+        Some(self.word_bounds(line, column))
+    }
+
     fn expanded(&self, point: Point) -> (Point, Point) {
         match self.sel_mode {
             SelMode::Char => (point, point),
@@ -518,7 +528,8 @@ impl Session {
     /// Return all grid line indices (from oldest history to bottom of screen)
     /// containing at least one match for `query`.
     fn search_match_lines(&self, query: &str, case_sensitive: bool, use_regex: bool) -> Vec<i32> {
-        if query.is_empty() || self.cols == 0 {
+        let matcher = terminal_render::SearchMatcher::new(query, case_sensitive, use_regex);
+        if matcher.is_empty() || self.cols == 0 {
             return Vec::new();
         }
         let history = self.term.history_size() as i32;
@@ -528,8 +539,7 @@ impl Session {
                 Point::new(Line(line), Column(0)),
                 Point::new(Line(line), Column(self.cols.saturating_sub(1))),
             );
-            if !terminal_render::find_line_spans(&text, query, case_sensitive, use_regex).is_empty()
-            {
+            if !matcher.spans(&text).is_empty() {
                 lines.push(line);
             }
         }
@@ -1017,11 +1027,112 @@ enum SettingsTab {
     Vault,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SearchKey {
+    session: u64,
+    query: String,
+    case_sensitive: bool,
+    regex: bool,
+    output_bytes: u64,
+    cols: usize,
+}
+
+/// Match lines for the find bar, recomputed only when the query, the target
+/// session, or its output changes instead of rescanning scrollback each frame.
+#[derive(Clone, Debug)]
+struct SearchCache {
+    key: SearchKey,
+    lines: Vec<i32>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SplitDirection {
     #[default]
     Vertical,
     Horizontal,
+}
+
+/// Which slot a terminal pane occupies in a multi-pane layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaneKind {
+    SplitPrimary,
+    SplitSecondary,
+    Grid,
+}
+
+/// Deferred pane-header actions, applied after all panes are drawn so a click
+/// can never re-layout panes in the middle of a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaneAction {
+    Focus(usize),
+    Assign(PaneKind, usize),
+    Swap,
+    FlipDirection,
+    CloseSplit,
+    Maximize(usize),
+    ToggleBroadcast(usize),
+}
+
+const PANE_GAP: f32 = 4.0;
+const MAX_GRID_PANES: usize = 6;
+
+/// Rectangles for up to six grid panes. Rows are filled left to right and a
+/// short last row stretches its panes so no empty cell is left behind.
+fn grid_rects(area: Rect, count: usize, gap: f32) -> Vec<Rect> {
+    let count = count.min(MAX_GRID_PANES);
+    if count == 0 {
+        return Vec::new();
+    }
+    let cols = match count {
+        1 => 1,
+        2..=4 => 2,
+        _ => 3,
+    };
+    let rows = count.div_ceil(cols);
+    let height = ((area.height() - gap * (rows - 1) as f32) / rows as f32).max(40.0);
+    let mut out = Vec::with_capacity(count);
+    for row in 0..rows {
+        let in_row = (count - row * cols).min(cols);
+        let width = ((area.width() - gap * (in_row - 1) as f32) / in_row as f32).max(60.0);
+        for col in 0..in_row {
+            let min = Pos2::new(
+                area.left() + col as f32 * (width + gap),
+                area.top() + row as f32 * (height + gap),
+            );
+            out.push(Rect::from_min_size(min, Vec2::new(width, height)));
+        }
+    }
+    out
+}
+
+/// `(first pane, divider, second pane)` for a two-pane split.
+fn split_rects(area: Rect, dir: SplitDirection, ratio: f32, gap: f32) -> (Rect, Rect, Rect) {
+    match dir {
+        SplitDirection::Vertical => {
+            let usable = (area.width() - gap).max(2.0);
+            let min = 120f32.min(usable / 2.0);
+            let first = (usable * ratio).clamp(min, usable - min);
+            let a = Rect::from_min_size(area.min, Vec2::new(first, area.height()));
+            let d = Rect::from_min_size(
+                Pos2::new(a.right(), area.top()),
+                Vec2::new(gap, area.height()),
+            );
+            let b = Rect::from_min_max(Pos2::new(d.right(), area.top()), area.max);
+            (a, d, b)
+        }
+        SplitDirection::Horizontal => {
+            let usable = (area.height() - gap).max(2.0);
+            let min = 80f32.min(usable / 2.0);
+            let first = (usable * ratio).clamp(min, usable - min);
+            let a = Rect::from_min_size(area.min, Vec2::new(area.width(), first));
+            let d = Rect::from_min_size(
+                Pos2::new(area.left(), a.bottom()),
+                Vec2::new(area.width(), gap),
+            );
+            let b = Rect::from_min_max(Pos2::new(area.left(), d.bottom()), area.max);
+            (a, d, b)
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1254,7 +1365,13 @@ struct App {
     sftp_rename: Option<SftpRenameState>,
     split: bool,
     split_dir: SplitDirection,
-    split_secondary: usize,
+    /// Session ids shown in the (left/top, right/bottom) split panes. Stored by
+    /// id so focusing a pane never reorders the layout.
+    split_panes: Option<(u64, u64)>,
+    /// Sessions drawn in a split/grid pane last frame; their output is on
+    /// screen, so it must not raise an "unseen activity" dot on the tab.
+    visible_session_ids: HashSet<u64>,
+    search_cache: Option<SearchCache>,
     grid: bool,
     auto_reconnect: bool,
     hl_rules: Vec<(String, [u8; 3], bool)>,
@@ -1517,7 +1634,9 @@ impl App {
             sftp_rename: None,
             split: false,
             split_dir: SplitDirection::Vertical,
-            split_secondary: 1,
+            split_panes: None,
+            visible_session_ids: HashSet::new(),
+            search_cache: None,
             grid: false,
             auto_reconnect: false,
             hl_rules: vec![
@@ -2217,7 +2336,7 @@ impl App {
                     ui.label(egui::RichText::new("Command Palette").strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            egui::RichText::new("↑↓ move · ↵ run · esc close")
+                            egui::RichText::new("⏶⏷ move · Enter run · Esc close")
                                 .small()
                                 .color(muted()),
                         );
@@ -2516,7 +2635,7 @@ impl App {
                             ui.label("/");
                             ui.add(egui::DragValue::new(&mut self.sub_prefix).range(0..=32));
                             ui.add_space(8.0);
-                            ui.label("Split → /");
+                            ui.label("Split into /");
                             ui.add(egui::DragValue::new(&mut self.sub_split_prefix).range(1..=32));
                         });
                         ui.add_space(4.0);
@@ -2818,7 +2937,7 @@ impl App {
                                     empty_state(
                                         ui,
                                         "No session logs yet",
-                                        "Start logging from Session → Start logging or the LOG status pill.",
+                                        "Start logging from Session › Start logging or the LOG status pill.",
                                     );
                                 }
                                 for entry in &self.logs_viewer.entries {
@@ -3182,7 +3301,7 @@ impl App {
                     ui.label(egui::RichText::new("Connect").size(18.0).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            egui::RichText::new("↑↓ select · ↵ connect · esc close")
+                            egui::RichText::new("⏶⏷ select · Enter connect · Esc close")
                                 .small()
                                 .color(muted()),
                         );
@@ -4149,6 +4268,263 @@ impl App {
         self.dispatch_command(&bytes);
     }
 
+    /// Resolve the two split panes to session indices. Panes are remembered by
+    /// session id, so focusing either pane never swaps them. A tab activated
+    /// elsewhere (tab bar, palette) that is not visible replaces the first pane.
+    fn resolve_split_panes(&mut self) -> Option<(usize, usize)> {
+        let n = self.sessions.len();
+        if n < 2 {
+            return None;
+        }
+        let active = self.active.min(n - 1);
+        let find = |id: u64| self.sessions.iter().position(|s| s.id == id);
+        let (mut a, mut b) = self
+            .split_panes
+            .and_then(|(a, b)| Some((find(a)?, find(b)?)))
+            .filter(|(a, b)| a != b)
+            // First entry into split: keep tab order (earlier tab on the left).
+            .unwrap_or(if active + 1 < n {
+                (active, active + 1)
+            } else {
+                (active - 1, active)
+            });
+        if active != a && active != b {
+            a = active;
+        }
+        if a == b {
+            b = (a + 1) % n;
+        }
+        self.split_panes = Some((self.sessions[a].id, self.sessions[b].id));
+        Some((a, b))
+    }
+
+    fn apply_pane_actions(&mut self, actions: Vec<PaneAction>) {
+        for action in actions {
+            match action {
+                PaneAction::Focus(i) => self.focus_tab(i),
+                PaneAction::Assign(kind, i) => {
+                    if let Some((a, b)) = self.resolve_split_panes() {
+                        let (a, b) = match kind {
+                            PaneKind::SplitPrimary if i == b => (b, a),
+                            PaneKind::SplitPrimary => (i, b),
+                            PaneKind::SplitSecondary if i == a => (b, a),
+                            PaneKind::SplitSecondary => (a, i),
+                            PaneKind::Grid => (a, b),
+                        };
+                        self.split_panes = Some((self.sessions[a].id, self.sessions[b].id));
+                        self.focus_tab(i);
+                    }
+                }
+                PaneAction::Swap => {
+                    if let Some((a, b)) = self.split_panes {
+                        self.split_panes = Some((b, a));
+                    }
+                }
+                PaneAction::FlipDirection => {
+                    self.split_dir = match self.split_dir {
+                        SplitDirection::Vertical => SplitDirection::Horizontal,
+                        SplitDirection::Horizontal => SplitDirection::Vertical,
+                    };
+                }
+                PaneAction::CloseSplit => self.split = false,
+                PaneAction::Maximize(i) => {
+                    self.grid = false;
+                    self.split = false;
+                    self.focus_tab(i);
+                }
+                PaneAction::ToggleBroadcast(i) => {
+                    if let Some(s) = self.sessions.get_mut(i) {
+                        s.broadcast_selected = !s.broadcast_selected;
+                    }
+                }
+            }
+        }
+    }
+
+    /// One terminal pane in a split or grid: a fixed-height header strip and the
+    /// terminal below it, both confined to `rect`.
+    fn pane_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        idx: usize,
+        kind: PaneKind,
+    ) -> Vec<PaneAction> {
+        let mut actions = Vec::new();
+        if let Some(session) = self.sessions.get_mut(idx) {
+            session.unread_activity = false;
+        }
+        let Some(session) = self.sessions.get(idx) else {
+            return actions;
+        };
+        self.visible_session_ids.insert(session.id);
+        let is_active = idx == self.active;
+        let title = session.title.clone();
+        let proto = session.origin.protocol().to_string();
+        let alive = !session.exited && !session.opening;
+        let in_sync = session.broadcast_selected;
+        let dot = session
+            .tab_color
+            .color()
+            .unwrap_or_else(|| if alive { ok() } else { muted() });
+        let mirrored = self.sync_input && (in_sync || is_active);
+        let show_b = self.sync_input || self.broadcast;
+        let titles: Vec<String> = if kind == PaneKind::Grid {
+            Vec::new()
+        } else {
+            self.sessions.iter().map(|s| s.title.clone()).collect()
+        };
+        let frame_color = if is_active {
+            accent()
+        } else if mirrored {
+            tint(warn(), 150)
+        } else {
+            border()
+        };
+        let header_h = metrics().compact_btn_h;
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+                ui.painter().rect_filled(rect, 0.0, bg());
+                ui.painter().rect_stroke(
+                    rect,
+                    0.0,
+                    Stroke::new(1.0, frame_color),
+                    egui::StrokeKind::Inside,
+                );
+                let inner = rect.shrink2(Vec2::new(6.0, 3.0));
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(inner)
+                        .layout(Layout::top_down(Align::Min)),
+                    |ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), header_h),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_min_size(Vec2::new(ui.available_width(), header_h));
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    match kind {
+                                        PaneKind::Grid => {
+                                            if ui
+                                                .compact("⛶")
+                                                .on_hover_text("Maximize this pane")
+                                                .clicked()
+                                            {
+                                                actions.push(PaneAction::Maximize(idx));
+                                            }
+                                        }
+                                        PaneKind::SplitSecondary => {
+                                            if ui
+                                                .compact("×")
+                                                .on_hover_text("Close split")
+                                                .clicked()
+                                            {
+                                                actions.push(PaneAction::CloseSplit);
+                                            }
+                                            if ui
+                                                .compact(match self.split_dir {
+                                                    SplitDirection::Vertical => "⬍",
+                                                    SplitDirection::Horizontal => "⬌",
+                                                })
+                                                .on_hover_text("Switch side-by-side / stacked")
+                                                .clicked()
+                                            {
+                                                actions.push(PaneAction::FlipDirection);
+                                            }
+                                            if ui
+                                                .compact("Swap")
+                                                .on_hover_text("Swap panes")
+                                                .clicked()
+                                            {
+                                                actions.push(PaneAction::Swap);
+                                            }
+                                        }
+                                        PaneKind::SplitPrimary => {}
+                                    }
+                                    if show_b
+                                        && status_pill(
+                                            ui,
+                                            "B",
+                                            in_sync,
+                                            warn(),
+                                            "Include this pane in Sync / Broadcast",
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(PaneAction::ToggleBroadcast(idx));
+                                    }
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        status_dot(ui, dot, 2.5);
+                                        protocol_badge(ui, &proto);
+                                        if kind == PaneKind::Grid {
+                                            let label = ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&title)
+                                                        .small()
+                                                        .strong()
+                                                        .color(if is_active {
+                                                            text_c()
+                                                        } else {
+                                                            muted()
+                                                        }),
+                                                )
+                                                .selectable(false)
+                                                .truncate()
+                                                .sense(egui::Sense::click()),
+                                            );
+                                            if label.clicked() {
+                                                actions.push(PaneAction::Focus(idx));
+                                            }
+                                        } else {
+                                            let width = ui.available_width().clamp(80.0, 220.0);
+                                            egui::ComboBox::from_id_salt(("pane-pick", kind as u8))
+                                                .selected_text(
+                                                    egui::RichText::new(truncate_label(&title, 30))
+                                                        .small()
+                                                        .strong()
+                                                        .color(if is_active {
+                                                            text_c()
+                                                        } else {
+                                                            muted()
+                                                        }),
+                                                )
+                                                .width(width)
+                                                .show_ui(ui, |ui| {
+                                                    for (i, t) in titles.iter().enumerate() {
+                                                        if ui
+                                                            .selectable_label(
+                                                                i == idx,
+                                                                truncate_label(t, 36),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            actions
+                                                                .push(PaneAction::Assign(kind, i));
+                                                        }
+                                                    }
+                                                });
+                                        }
+                                    });
+                                });
+                            },
+                        );
+                        let y = ui.cursor().top() + 1.0;
+                        ui.painter()
+                            .hline(inner.x_range(), y, Stroke::new(1.0, border()));
+                        ui.add_space(4.0);
+                        self.terminal_pane(ui, idx);
+                    },
+                );
+            },
+        );
+        actions
+    }
+
     /// Terminal grid + keyboard input + mouse selection, drawn inside the card.
     fn terminal_pane(&mut self, ui: &mut egui::Ui, idx: usize) {
         if self.sessions.is_empty() {
@@ -4310,7 +4686,9 @@ impl App {
         self.sessions[active].cell_width = cell_w;
         self.sessions[active].cell_height = cell_h;
 
-        let origin = ui.min_rect().min;
+        // Place the grid where the next widget goes (below any pane header or
+        // find bar), never at the top of the parent, or it paints over them.
+        let origin = ui.available_rect_before_wrap().min;
         let grid = Rect::from_min_size(
             origin,
             Vec2::new(cols as f32 * cell_w, rows as f32 * cell_h),
@@ -4532,14 +4910,19 @@ impl App {
 
         let sel = self.sessions[active].selection();
         let hover = if resp.hovered() && self.sessions[active].sel_anchor.is_none() {
-            pointer_pos.filter(|pos| grid.contains(*pos)).map(|pos| {
-                let cell = cell_at(pos, display_offset);
-                let (start, end) = self.sessions[active].word_bounds(cell.line.0, cell.column.0);
-                (
-                    Point::new(cell.line, Column(start)),
-                    Point::new(cell.line, Column(end)),
-                )
-            })
+            pointer_pos
+                .filter(|pos| grid.contains(*pos))
+                .and_then(|pos| {
+                    let cell = cell_at(pos, display_offset);
+                    // Blank cells and separators are not words; highlighting
+                    // them looks like a second, stray cursor.
+                    let (start, end) =
+                        self.sessions[active].hover_word(cell.line.0, cell.column.0)?;
+                    Some((
+                        Point::new(cell.line, Column(start)),
+                        Point::new(cell.line, Column(end)),
+                    ))
+                })
         } else {
             None
         };
@@ -4596,8 +4979,8 @@ impl App {
             ui.painter().text(
                 pill_rect.center(),
                 Align2::CENTER_CENTER,
-                format!("↓ Live (+{display_offset})"),
-                FontId::monospace(10.5),
+                format!("⏷ Live +{display_offset}"),
+                FontId::proportional(11.0),
                 fg,
             );
             if jump_resp
@@ -5766,7 +6149,7 @@ impl App {
             {
                 sess.log_id = Some(log_id);
             }
-            self.flash = format!("Logging → {path}");
+            self.flash = format!("Logging to {path}");
         }
     }
 
@@ -5832,7 +6215,7 @@ impl App {
         match std::fs::write(&path, out) {
             Ok(()) => {
                 self.flash = format!(
-                    "Exported {} devices → {}",
+                    "Exported {} devices to {}",
                     self.devices.len(),
                     path.display()
                 )
@@ -6056,11 +6439,29 @@ impl App {
         }
     }
 
-    fn search_match_lines_for_active(&self) -> Vec<i32> {
+    fn search_match_lines_for_active(&mut self) -> Vec<i32> {
         let Some(sess) = self.sessions.get(self.active) else {
             return Vec::new();
         };
-        sess.search_match_lines(&self.search, self.search_case, self.search_regex)
+        let key = SearchKey {
+            session: sess.id,
+            query: self.search.clone(),
+            case_sensitive: self.search_case,
+            regex: self.search_regex,
+            output_bytes: sess.output_bytes,
+            cols: sess.cols,
+        };
+        if let Some(cache) = &self.search_cache {
+            if cache.key == key {
+                return cache.lines.clone();
+            }
+        }
+        let lines = sess.search_match_lines(&self.search, self.search_case, self.search_regex);
+        self.search_cache = Some(SearchCache {
+            key,
+            lines: lines.clone(),
+        });
+        lines
     }
 
     fn jump_search_match(&mut self, forward: bool) {
@@ -6560,7 +6961,7 @@ impl App {
         let credential_ref = saved.credential_ref.clone().filter(|r| !r.is_empty());
         if let Some(reference) = &credential_ref {
             if self.vault.is_none() && vault::is_locked_for(reference) {
-                self.sftp_msg = "Vault is locked — unlock it in Tools → Credentials first".into();
+                self.sftp_msg = "Vault is locked — unlock it in Tools › Credentials first".into();
                 return;
             }
         }
@@ -6639,7 +7040,7 @@ impl App {
         let local = format!("/tmp/{name}");
         match security::build_scp_argv(&spec, false, &[remote.to_string(), local.clone()]) {
             Ok(argv) => {
-                self.sftp_msg = format!("downloading → {local}");
+                self.sftp_msg = format!("downloading to {local}");
                 std::thread::spawn(move || {
                     let _ = std::process::Command::new(&argv[0])
                         .args(&argv[1..])
@@ -6851,7 +7252,7 @@ impl App {
             {
                 sess.log_id = Some(log_id);
             }
-            self.flash = format!("Logging → {path}");
+            self.flash = format!("Logging to {path}");
         }
     }
 
@@ -7196,7 +7597,7 @@ impl App {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!("{title}_{}.txt", chrono_like_timestamp()));
         match std::fs::write(&path, text) {
-            Ok(()) => self.flash = format!("exported → {}", path.display()),
+            Ok(()) => self.flash = format!("exported to {}", path.display()),
             Err(e) => self.flash = format!("export failed: {e}"),
         }
     }
@@ -7625,7 +8026,11 @@ impl App {
             let index = self.pump_cursor % count;
             let before = self.sessions[index].output_bytes;
             self.sessions[index].pump();
-            if index != self.active && self.sessions[index].output_bytes > before {
+            let id = self.sessions[index].id;
+            if index != self.active
+                && !self.visible_session_ids.contains(&id)
+                && self.sessions[index].output_bytes > before
+            {
                 self.sessions[index].unread_activity = true;
             }
             self.pump_cursor = (index + 1) % count;
@@ -9101,7 +9506,7 @@ impl App {
                                     } else if self.sessions[i].exited {
                                         "○"
                                     } else if self.sessions[i].log_path.is_some() {
-                                        "●"
+                                        "⏺"
                                     } else if unread {
                                         "•"
                                     } else {
@@ -9355,45 +9760,91 @@ impl App {
                 });
             });
 
-        // Live Keystroke Sync Input safety banner.
+        // Live Keystroke Sync Input banner: one slim, non-selectable strip with
+        // the controls laid out first so the summary truncates instead of
+        // pushing the buttons off-screen or clipping them vertically.
         if self.sync_input {
-            let synced_count = self
+            let targets: Vec<String> = self
                 .sessions
                 .iter()
                 .enumerate()
                 .filter(|(i, s)| {
                     !s.exited && !s.opening && (s.broadcast_selected || *i == self.active)
                 })
-                .count();
+                .map(|(_, s)| s.title.clone())
+                .collect();
+            let summary = match targets.len() {
+                0 => "No live session will receive input".to_string(),
+                1 => format!("Typing goes to 1 session: {}", targets[0]),
+                n => {
+                    let mut names = targets
+                        .iter()
+                        .take(3)
+                        .map(|t| truncate_label(t, 18))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if n > 3 {
+                        names.push_str(&format!(" +{}", n - 3));
+                    }
+                    format!("Typing is mirrored to {n} sessions: {names}")
+                }
+            };
+            let mut stop = false;
+            let mut pick = false;
             egui::Panel::top("sync_banner")
-                .exact_size(26.0)
+                .exact_size(24.0)
                 .frame(
                     egui::Frame::NONE
-                        .fill(tint(warn(), 36))
-                        .stroke(Stroke::new(1.0, tint(warn(), 140)))
-                        .inner_margin(Margin::symmetric(10, 2)),
+                        .fill(tint(warn(), 26))
+                        .stroke(Stroke::new(1.0, tint(warn(), 110)))
+                        .inner_margin(Margin::symmetric(8, 0)),
                 )
                 .show(ui, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        pill(ui, "SYNC LIVE", warn());
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Keystrokes mirror to {synced_count} live session(s)"
-                            ))
-                            .small()
-                            .strong()
-                            .color(warn()),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.add(danger_ghost_button("Stop Sync")).clicked() {
-                                self.sync_input = false;
-                            }
-                            if ui.compact("Targets…").clicked() {
-                                self.show_targets = true;
-                            }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if status_pill(
+                            ui,
+                            "STOP",
+                            true,
+                            danger(),
+                            &format!("Stop Sync Input ({}+Shift+S)", primary_key_label()),
+                        )
+                        .clicked()
+                        {
+                            stop = true;
+                        }
+                        if status_pill(ui, "TARGETS", false, warn(), "Choose synced sessions")
+                            .clicked()
+                        {
+                            pick = true;
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new("⏺ SYNC")
+                                        .font(FontId::monospace(11.0))
+                                        .strong()
+                                        .color(warn()),
+                                )
+                                .selectable(false),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(summary).small().color(text_c()),
+                                )
+                                .selectable(false)
+                                .truncate(),
+                            );
                         });
                     });
                 });
+            if stop {
+                self.sync_input = false;
+            }
+            if pick {
+                self.show_targets = true;
+            }
         }
 
         // Compact single-row Command Library chip bar.
@@ -9454,7 +9905,7 @@ impl App {
                                     }
                                     for command in &visible {
                                         let prefix = match command.risk_level.as_str() {
-                                            "high" => "▲ ",
+                                            "high" => "! ",
                                             "medium" => "• ",
                                             _ => "",
                                         };
@@ -9724,7 +10175,7 @@ impl App {
                             if ui
                                 .add_enabled(can_send, primary_button("Send"))
                                 .on_hover_text(
-                                    "Enter sends · Shift+Enter newline · Alt+↑/↓ history",
+                                    "Enter sends · Shift+Enter newline · Alt+Up/Down history",
                                 )
                                 .clicked()
                             {
@@ -9758,7 +10209,7 @@ impl App {
                             } else if let Some(s) = self.sessions.get(self.active) {
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(format!("→ {}", s.title))
+                                        egui::RichText::new(format!("To: {}", s.title))
                                             .small()
                                             .color(muted()),
                                     )
@@ -10095,7 +10546,7 @@ impl App {
                     ui.separator();
                     if rail_btn(
                         ui,
-                        "⚡",
+                        "+",
                         "Connect palette (Ctrl+T)",
                         self.connect_palette.is_some(),
                     ) {
@@ -10111,7 +10562,7 @@ impl App {
                     }
                     if rail_btn(
                         ui,
-                        "☰",
+                        "🗗",
                         "Sessions Manager (Ctrl+Shift+E)",
                         self.show_sessions,
                     ) {
@@ -10123,19 +10574,19 @@ impl App {
                     }
                     if rail_btn(
                         ui,
-                        "◈",
+                        "▣",
                         "Network Toolbox (IPv4/IPv6/ISO/TCP)",
                         self.show_toolbox,
                     ) {
                         self.show_toolbox = !self.show_toolbox;
                     }
-                    if rail_btn(ui, "▤", "SFTP Browser", self.show_sftp) {
+                    if rail_btn(ui, "⎘", "SFTP Browser", self.show_sftp) {
                         self.show_sftp = !self.show_sftp;
                     }
-                    if rail_btn(ui, "⇆", "SSH Tunnels", self.show_tunnels) {
+                    if rail_btn(ui, "⬌", "SSH Tunnels", self.show_tunnels) {
                         self.show_tunnels = !self.show_tunnels;
                     }
-                    if rail_btn(ui, "≡", "Session Logs Viewer", self.logs_viewer.open) {
+                    if rail_btn(ui, "☰", "Session Logs Viewer", self.logs_viewer.open) {
                         self.logs_viewer.open = !self.logs_viewer.open;
                         if self.logs_viewer.open {
                             self.refresh_logs();
@@ -10204,7 +10655,7 @@ impl App {
                                             if ui.compact("Copy").clicked() {
                                                 copy = Some(note.clone());
                                             }
-                                            if ui.compact("Send ⏎").clicked() {
+                                            if ui.compact("Send").clicked() {
                                                 send = Some(note.clone());
                                             }
                                             if ui.compact("Delete").clicked() {
@@ -10238,468 +10689,201 @@ impl App {
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::NONE.fill(bg()).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
-                let make_card = |focused: bool, show_border: bool| {
-                    egui::Frame::NONE
-                        .fill(bg())
-                        .stroke(if show_border {
-                            Stroke::new(1.0, if focused { accent() } else { border() })
-                        } else {
-                            Stroke::NONE
-                        })
-                        .inner_margin(Margin::symmetric(8, 6))
-                };
-                if self.grid && self.sessions.len() >= 2 {
+                if (self.split || self.grid) && self.sessions.len() < 2 {
+                    self.split = false;
+                    self.grid = false;
+                    self.flash = "Split/Grid view needs at least 2 open tabs".into();
+                }
+                let area = ui.available_rect_before_wrap();
+                self.visible_session_ids.clear();
+                if self.grid {
                     let n = self.sessions.len();
-                    let cols_count = if n >= 5 { 3 } else { 2 };
-                    let mut maximize_idx: Option<usize> = None;
-                    let mut toggle_bcast_idx: Option<usize> = None;
-                    ui.columns(cols_count, |cols| {
-                        for (ci, col) in cols.iter_mut().enumerate() {
-                            let idx_a = ci * 2;
-                            let idx_b = ci * 2 + 1;
-                            let h = (col.available_height() - 4.0) / 2.0;
-                            let w = col.available_width();
-                            for idx in [idx_a, idx_b] {
-                                if idx < n {
-                                    let is_active = idx == self.active;
-                                    let title = self.sessions[idx].title.clone();
-                                    let proto = self.sessions[idx].origin.protocol().to_string();
-                                    let alive = !self.sessions[idx].exited;
-                                    let bcast = self.sessions[idx].broadcast_selected;
-                                    let tc = self.sessions[idx].tab_color;
-                                    col.allocate_ui_with_layout(
-                                        Vec2::new(w, h),
-                                        Layout::top_down(Align::Min),
-                                        |ui| {
-                                            make_card(is_active, true).show(ui, |ui| {
-                                                ui.set_min_size(ui.available_size());
-                                                ui.horizontal(|ui| {
-                                                    status_dot(
-                                                        ui,
-                                                        tc.color().unwrap_or_else(|| {
-                                                            if alive {
-                                                                ok()
-                                                            } else {
-                                                                muted()
-                                                            }
-                                                        }),
-                                                        2.5,
-                                                    );
-                                                    protocol_badge(ui, &proto);
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(&title)
-                                                                .small()
-                                                                .strong()
-                                                                .color(if is_active {
-                                                                    text_c()
-                                                                } else {
-                                                                    muted()
-                                                                }),
-                                                        )
-                                                        .truncate(),
-                                                    );
-                                                    ui.with_layout(
-                                                        Layout::right_to_left(Align::Center),
-                                                        |ui| {
-                                                            if ui
-                                                                .compact("⤢")
-                                                                .on_hover_text("Maximize this pane")
-                                                                .clicked()
-                                                            {
-                                                                maximize_idx = Some(idx);
-                                                            }
-                                                            if status_pill(
-                                                                ui,
-                                                                "B",
-                                                                bcast,
-                                                                warn(),
-                                                                "Include pane in Sync / Broadcast",
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                toggle_bcast_idx = Some(idx);
-                                                            }
-                                                        },
-                                                    );
-                                                });
-                                                ui.separator();
-                                                self.terminal_pane(ui, idx);
-                                            });
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                    });
-                    if let Some(i) = toggle_bcast_idx {
-                        if let Some(s) = self.sessions.get_mut(i) {
-                            s.broadcast_selected = !s.broadcast_selected;
-                        }
+                    let mut order: Vec<usize> = (0..n.min(MAX_GRID_PANES)).collect();
+                    // Keep the active tab on screen even beyond the visible six.
+                    if self.active >= MAX_GRID_PANES {
+                        order[MAX_GRID_PANES - 1] = self.active;
                     }
-                    if let Some(i) = maximize_idx {
-                        self.grid = false;
-                        self.focus_tab(i);
+                    let rects = grid_rects(area, order.len(), PANE_GAP);
+                    let mut actions = Vec::new();
+                    for (idx, rect) in order.into_iter().zip(rects) {
+                        actions.extend(self.pane_view(ui, rect, idx, PaneKind::Grid));
                     }
+                    ui.advance_cursor_after_rect(area);
+                    self.apply_pane_actions(actions);
                     return;
                 }
-                if self.split && self.sessions.len() >= 2 {
-                    let primary_idx = self.active.min(self.sessions.len() - 1);
-                    let mut secondary_idx = self.split_secondary.min(self.sessions.len() - 1);
-                    if secondary_idx == primary_idx {
-                        secondary_idx = (primary_idx + 1) % self.sessions.len();
-                        self.split_secondary = secondary_idx;
-                    }
-                    let total_w = ui.available_width();
-                    let total_h = ui.available_height();
-                    let mut swap = false;
-                    let mut toggle_dir = false;
-                    let mut close_split = false;
-                    let session_titles: Vec<String> =
-                        self.sessions.iter().map(|s| s.title.clone()).collect();
-
-                    let draw_pane_header =
-                        |ui: &mut egui::Ui,
-                         pane_idx: usize,
-                         is_secondary: bool,
-                         active_idx: usize,
-                         split_secondary: &mut usize,
-                         swap: &mut bool,
-                         toggle_dir: &mut bool,
-                         close_split: &mut bool,
-                         split_dir: SplitDirection,
-                         titles: &[String],
-                         proto: &str,
-                         alive: bool| {
-                            ui.horizontal(|ui| {
-                                status_dot(ui, if alive { ok() } else { muted() }, 2.5);
-                                protocol_badge(ui, proto);
-                                if is_secondary {
-                                    egui::ComboBox::from_id_salt("split-secondary-pick")
-                                        .selected_text(truncate_label(&titles[pane_idx], 24))
-                                        .width(150.0)
-                                        .show_ui(ui, |ui| {
-                                            for (i, t) in titles.iter().enumerate() {
-                                                if i != active_idx {
-                                                    ui.selectable_value(
-                                                        split_secondary,
-                                                        i,
-                                                        truncate_label(t, 28),
-                                                    );
-                                                }
-                                            }
-                                        });
-                                } else {
-                                    ui.label(
-                                        egui::RichText::new(truncate_label(&titles[pane_idx], 28))
-                                            .small()
-                                            .strong()
-                                            .color(if pane_idx == active_idx {
-                                                text_c()
-                                            } else {
-                                                muted()
-                                            }),
-                                    );
-                                }
-                                if is_secondary {
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.compact("✕").on_hover_text("Close split").clicked()
-                                        {
-                                            *close_split = true;
-                                        }
-                                        if ui
-                                            .compact(if split_dir == SplitDirection::Vertical {
-                                                "⬍"
-                                            } else {
-                                                "⬌"
-                                            })
-                                            .on_hover_text("Switch vertical / horizontal split")
-                                            .clicked()
-                                        {
-                                            *toggle_dir = true;
-                                        }
-                                        if ui.compact("⇄").on_hover_text("Swap panes").clicked() {
-                                            *swap = true;
-                                        }
-                                    });
-                                }
+                if self.split {
+                    if let Some((first, second)) = self.resolve_split_panes() {
+                        let (rect_a, divider, rect_b) =
+                            split_rects(area, self.split_dir, self.split_ratio, PANE_GAP + 2.0);
+                        let mut actions = self.pane_view(ui, rect_a, first, PaneKind::SplitPrimary);
+                        let handle = ui
+                            .interact(divider, ui.id().with("split-divider"), egui::Sense::drag())
+                            .on_hover_cursor(match self.split_dir {
+                                SplitDirection::Vertical => egui::CursorIcon::ResizeHorizontal,
+                                SplitDirection::Horizontal => egui::CursorIcon::ResizeVertical,
                             });
-                            ui.separator();
+                        let line_color = if handle.hovered() || handle.dragged() {
+                            accent()
+                        } else {
+                            border()
                         };
-
-                    let p1_proto = self.sessions[primary_idx].origin.protocol().to_string();
-                    let p1_alive = !self.sessions[primary_idx].exited;
-                    let p2_proto = self.sessions[secondary_idx].origin.protocol().to_string();
-                    let p2_alive = !self.sessions[secondary_idx].exited;
-
-                    match self.split_dir {
-                        SplitDirection::Vertical => {
-                            let w1 = (total_w * self.split_ratio)
-                                .clamp(120.0, (total_w - 126.0).max(120.0));
-                            let w2 = (total_w - w1 - 6.0).max(120.0);
-                            ui.horizontal(|ui| {
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(w1, total_h),
-                                    Layout::top_down(Align::Min),
-                                    |ui| {
-                                        make_card(self.active == primary_idx, true).show(
-                                            ui,
-                                            |ui| {
-                                                ui.set_min_size(ui.available_size());
-                                                draw_pane_header(
-                                                    ui,
-                                                    primary_idx,
-                                                    false,
-                                                    self.active,
-                                                    &mut self.split_secondary,
-                                                    &mut swap,
-                                                    &mut toggle_dir,
-                                                    &mut close_split,
-                                                    self.split_dir,
-                                                    &session_titles,
-                                                    &p1_proto,
-                                                    p1_alive,
-                                                );
-                                                self.terminal_pane(ui, primary_idx);
-                                            },
-                                        );
-                                    },
-                                );
-                                let div = ui
-                                    .allocate_response(Vec2::new(6.0, total_h), egui::Sense::drag())
-                                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-                                if div.dragged() {
-                                    self.split_ratio = (self.split_ratio
-                                        + div.drag_delta().x / total_w)
-                                        .clamp(0.2, 0.8);
-                                }
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(w2, total_h),
-                                    Layout::top_down(Align::Min),
-                                    |ui| {
-                                        make_card(self.active == secondary_idx, true).show(
-                                            ui,
-                                            |ui| {
-                                                ui.set_min_size(ui.available_size());
-                                                draw_pane_header(
-                                                    ui,
-                                                    secondary_idx,
-                                                    true,
-                                                    self.active,
-                                                    &mut self.split_secondary,
-                                                    &mut swap,
-                                                    &mut toggle_dir,
-                                                    &mut close_split,
-                                                    self.split_dir,
-                                                    &session_titles,
-                                                    &p2_proto,
-                                                    p2_alive,
-                                                );
-                                                self.terminal_pane(ui, secondary_idx);
-                                            },
-                                        );
-                                    },
-                                );
-                            });
-                        }
-                        SplitDirection::Horizontal => {
-                            let h1 = (total_h * self.split_ratio)
-                                .clamp(90.0, (total_h - 96.0).max(90.0));
-                            let h2 = (total_h - h1 - 6.0).max(90.0);
-                            ui.vertical(|ui| {
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(total_w, h1),
-                                    Layout::top_down(Align::Min),
-                                    |ui| {
-                                        make_card(self.active == primary_idx, true).show(
-                                            ui,
-                                            |ui| {
-                                                ui.set_min_size(ui.available_size());
-                                                draw_pane_header(
-                                                    ui,
-                                                    primary_idx,
-                                                    false,
-                                                    self.active,
-                                                    &mut self.split_secondary,
-                                                    &mut swap,
-                                                    &mut toggle_dir,
-                                                    &mut close_split,
-                                                    self.split_dir,
-                                                    &session_titles,
-                                                    &p1_proto,
-                                                    p1_alive,
-                                                );
-                                                self.terminal_pane(ui, primary_idx);
-                                            },
-                                        );
-                                    },
-                                );
-                                let div = ui
-                                    .allocate_response(Vec2::new(total_w, 6.0), egui::Sense::drag())
-                                    .on_hover_cursor(egui::CursorIcon::ResizeVertical);
-                                if div.dragged() {
-                                    self.split_ratio = (self.split_ratio
-                                        + div.drag_delta().y / total_h)
-                                        .clamp(0.2, 0.8);
-                                }
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(total_w, h2),
-                                    Layout::top_down(Align::Min),
-                                    |ui| {
-                                        make_card(self.active == secondary_idx, true).show(
-                                            ui,
-                                            |ui| {
-                                                ui.set_min_size(ui.available_size());
-                                                draw_pane_header(
-                                                    ui,
-                                                    secondary_idx,
-                                                    true,
-                                                    self.active,
-                                                    &mut self.split_secondary,
-                                                    &mut swap,
-                                                    &mut toggle_dir,
-                                                    &mut close_split,
-                                                    self.split_dir,
-                                                    &session_titles,
-                                                    &p2_proto,
-                                                    p2_alive,
-                                                );
-                                                self.terminal_pane(ui, secondary_idx);
-                                            },
-                                        );
-                                    },
-                                );
-                            });
-                        }
-                    }
-                    if swap {
-                        self.active = secondary_idx;
-                        self.split_secondary = primary_idx;
-                    }
-                    if toggle_dir {
-                        self.split_dir = match self.split_dir {
-                            SplitDirection::Vertical => SplitDirection::Horizontal,
-                            SplitDirection::Horizontal => SplitDirection::Vertical,
+                        let _ = match self.split_dir {
+                            SplitDirection::Vertical => ui.painter().vline(
+                                divider.center().x,
+                                divider.y_range(),
+                                Stroke::new(1.0, line_color),
+                            ),
+                            SplitDirection::Horizontal => ui.painter().hline(
+                                divider.x_range(),
+                                divider.center().y,
+                                Stroke::new(1.0, line_color),
+                            ),
                         };
+                        if handle.dragged() {
+                            let delta = handle.drag_delta();
+                            let step = match self.split_dir {
+                                SplitDirection::Vertical => delta.x / area.width().max(1.0),
+                                SplitDirection::Horizontal => delta.y / area.height().max(1.0),
+                            };
+                            self.split_ratio = (self.split_ratio + step).clamp(0.15, 0.85);
+                        }
+                        if handle.double_clicked() {
+                            self.split_ratio = 0.5;
+                        }
+                        actions.extend(self.pane_view(
+                            ui,
+                            rect_b,
+                            second,
+                            PaneKind::SplitSecondary,
+                        ));
+                        ui.advance_cursor_after_rect(area);
+                        self.apply_pane_actions(actions);
+                        return;
                     }
-                    if close_split {
-                        self.split = false;
-                    }
-                    return;
                 }
-                make_card(false, false).show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    if self.search_open {
-                        let matches = self.search_match_lines_for_active();
-                        if matches.is_empty() {
-                            self.search_active_line = None;
-                            self.search_cursor = 0;
-                        } else if self.search_cursor >= matches.len() {
-                            self.search_cursor = 0;
-                        }
-                        let mut go_next = false;
-                        let mut go_prev = false;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            ui.label(egui::RichText::new("FIND").small().strong().color(muted()));
-                            let before = self.search.clone();
-                            let response = ui.add(
-                                egui::TextEdit::singleline(&mut self.search)
-                                    .hint_text("Search scrollback…")
-                                    .desired_width(210.0),
-                            );
-                            if self.search != before {
+                egui::Frame::NONE
+                    .fill(bg())
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        if self.search_open {
+                            let matches = self.search_match_lines_for_active();
+                            if matches.is_empty() {
+                                self.search_active_line = None;
                                 self.search_cursor = 0;
-                                let updated = self.search_match_lines_for_active();
-                                self.search_active_line = updated.first().copied();
-                                if let Some(line) = self.search_active_line {
-                                    if let Some(sess) = self.sessions.get_mut(self.active) {
-                                        sess.scroll_to_line(line);
+                            } else if self.search_cursor >= matches.len() {
+                                self.search_cursor = 0;
+                            }
+                            let mut go_next = false;
+                            let mut go_prev = false;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(
+                                    egui::RichText::new("FIND").small().strong().color(muted()),
+                                );
+                                let before = self.search.clone();
+                                let response = ui.add(
+                                    egui::TextEdit::singleline(&mut self.search)
+                                        .hint_text("Search scrollback…")
+                                        .desired_width(210.0),
+                                );
+                                if self.search != before {
+                                    self.search_cursor = 0;
+                                    let updated = self.search_match_lines_for_active();
+                                    self.search_active_line = updated.first().copied();
+                                    if let Some(line) = self.search_active_line {
+                                        if let Some(sess) = self.sessions.get_mut(self.active) {
+                                            sess.scroll_to_line(line);
+                                        }
                                     }
                                 }
-                            }
-                            if self.search_focus {
-                                response.request_focus();
-                                self.search_focus = false;
-                            }
-                            if response.has_focus() {
-                                if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                                    self.search_open = false;
-                                } else if ui.input(|input| {
-                                    input.key_pressed(egui::Key::Enter) && input.modifiers.shift
-                                }) {
+                                if self.search_focus {
+                                    response.request_focus();
+                                    self.search_focus = false;
+                                }
+                                if response.has_focus() {
+                                    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                                        self.search_open = false;
+                                    } else if ui.input(|input| {
+                                        input.key_pressed(egui::Key::Enter) && input.modifiers.shift
+                                    }) {
+                                        go_prev = true;
+                                    } else if ui.input(|input| input.key_pressed(egui::Key::Enter))
+                                    {
+                                        go_next = true;
+                                    }
+                                }
+                                if status_pill(ui, "Aa", self.search_case, accent(), "Match case")
+                                    .clicked()
+                                {
+                                    self.search_case = !self.search_case;
+                                }
+                                if status_pill(
+                                    ui,
+                                    ".*",
+                                    self.search_regex,
+                                    accent(),
+                                    "Regular expression",
+                                )
+                                .clicked()
+                                {
+                                    self.search_regex = !self.search_regex;
+                                }
+                                if ui
+                                    .compact("⏶")
+                                    .on_hover_text("Previous match (Shift+Enter)")
+                                    .clicked()
+                                {
                                     go_prev = true;
-                                } else if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                                }
+                                if ui
+                                    .compact("⏷")
+                                    .on_hover_text("Next match (Enter)")
+                                    .clicked()
+                                {
                                     go_next = true;
                                 }
+                                let count_label = if self.search.is_empty() {
+                                    String::new()
+                                } else if matches.is_empty() {
+                                    "0 matches".into()
+                                } else {
+                                    format!("{}/{}", self.search_cursor + 1, matches.len())
+                                };
+                                if !count_label.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(count_label).small().monospace().color(
+                                            if matches.is_empty() {
+                                                danger()
+                                            } else {
+                                                muted()
+                                            },
+                                        ),
+                                    );
+                                }
+                                if ui
+                                    .compact("×")
+                                    .on_hover_text("Close find bar (Esc)")
+                                    .clicked()
+                                {
+                                    self.search.clear();
+                                    self.search_active_line = None;
+                                    self.search_open = false;
+                                }
+                            });
+                            if go_next {
+                                self.jump_search_match(true);
+                            } else if go_prev {
+                                self.jump_search_match(false);
                             }
-                            if status_pill(ui, "Aa", self.search_case, accent(), "Match case")
-                                .clicked()
-                            {
-                                self.search_case = !self.search_case;
-                            }
-                            if status_pill(
-                                ui,
-                                ".*",
-                                self.search_regex,
-                                accent(),
-                                "Regular expression",
-                            )
-                            .clicked()
-                            {
-                                self.search_regex = !self.search_regex;
-                            }
-                            if ui
-                                .compact("↑")
-                                .on_hover_text("Previous match (Shift+Enter)")
-                                .clicked()
-                            {
-                                go_prev = true;
-                            }
-                            if ui
-                                .compact("↓")
-                                .on_hover_text("Next match (Enter)")
-                                .clicked()
-                            {
-                                go_next = true;
-                            }
-                            let count_label = if self.search.is_empty() {
-                                String::new()
-                            } else if matches.is_empty() {
-                                "0 matches".into()
-                            } else {
-                                format!("{}/{}", self.search_cursor + 1, matches.len())
-                            };
-                            if !count_label.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(count_label).small().monospace().color(
-                                        if matches.is_empty() {
-                                            danger()
-                                        } else {
-                                            muted()
-                                        },
-                                    ),
-                                );
-                            }
-                            if ui
-                                .compact("✕")
-                                .on_hover_text("Close find bar (Esc)")
-                                .clicked()
-                            {
-                                self.search.clear();
-                                self.search_active_line = None;
-                                self.search_open = false;
-                            }
-                        });
-                        if go_next {
-                            self.jump_search_match(true);
-                        } else if go_prev {
-                            self.jump_search_match(false);
+                            ui.separator();
                         }
-                        ui.separator();
-                    }
-                    self.terminal_pane(ui, self.active.min(self.sessions.len().saturating_sub(1)));
-                });
+                        self.terminal_pane(
+                            ui,
+                            self.active.min(self.sessions.len().saturating_sub(1)),
+                        );
+                    });
             });
 
         if self.last_flash != self.flash {
@@ -11376,7 +11560,7 @@ impl App {
                     }
                     for v in views {
                         ui.horizontal(|ui| {
-                            ui.label(if v.running { "●" } else { "✕" });
+                            ui.label(if v.running { "⏺" } else { "×" });
                             ui.label(format!(
                                 "{} {} {} via {}",
                                 v.kind.to_uppercase(),
@@ -11476,7 +11660,7 @@ impl App {
                     if let Some(mut ren) = self.sftp_rename.take() {
                         let mut cancel_ren = false;
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Rename →").small().color(accent()));
+                            ui.label(egui::RichText::new("Rename to").small().color(accent()));
                             ui.add(
                                 egui::TextEdit::singleline(&mut ren.new_name).desired_width(220.0),
                             );
@@ -11553,11 +11737,11 @@ impl App {
                                                     .unwrap_or(&e.name)
                                                     .to_string();
                                                 let prefix = if e.is_dir {
-                                                    "📁 "
+                                                    "⊞ "
                                                 } else if e.is_link {
-                                                    "🔗 "
+                                                    "⎘ "
                                                 } else {
-                                                    "📄 "
+                                                    "· "
                                                 };
                                                 if ui
                                                     .selectable_label(
@@ -11919,7 +12103,7 @@ impl App {
                         ("Double / Triple click", "Select word / whole line"),
                         ("Shift + Page Up/Down", "Scroll history by a page"),
                         ("Enter / Shift+Enter", "Send / newline in Composer"),
-                        ("Alt + ↑ / ↓", "Cycle command composer history"),
+                        ("Alt + Up / Down", "Cycle command composer history"),
                     ] {
                         let mac = cfg!(target_os = "macos");
                         let key = if mac {
@@ -12030,7 +12214,7 @@ impl App {
                 .default_width(440.0)
                 .show(&ctx, |ui| {
                     ui.label(
-                        egui::RichText::new("keyword (case-insensitive) → colour")
+                        egui::RichText::new("keyword (case-insensitive) and colour")
                             .small()
                             .color(muted()),
                     );
@@ -12043,7 +12227,7 @@ impl App {
                             if ui.color_edit_button_srgba(&mut c).changed() {
                                 *col = [c.r(), c.g(), c.b()];
                             }
-                            if ui.compact("✕").clicked() {
+                            if ui.compact("×").clicked() {
                                 remove = Some(idx);
                             }
                         });
@@ -15835,12 +16019,19 @@ mod tests {
 
     #[test]
     fn ui_density_survives_settings_save_and_reload() {
+        // Read the persisted record directly: reloading through
+        // `load_ui_settings` would flip the process-wide density and race
+        // with layout tests running in parallel.
         let mut app = test_app();
         app.ui_settings.density = UiDensity::Standard;
-        app.save_ui_settings();
-        app.ui_settings.density = UiDensity::Compact;
-        app.load_ui_settings();
-        assert_eq!(app.ui_settings.density, UiDensity::Standard);
+        app.ui_settings.theme = theme_name(app.theme_idx).into();
+        let _ = app.db.save_named_setting("ui.egui", &app.ui_settings);
+        let loaded = app
+            .db
+            .load_named_setting::<UiSettings>("ui.egui")
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.density, UiDensity::Standard);
     }
 
     #[test]
@@ -15987,6 +16178,168 @@ mod tests {
         app.focus_tab(1);
         assert_eq!(app.active, 1);
         assert!(!app.sessions[1].unread_activity);
+    }
+
+    fn text_rects(out: &egui::FullOutput, needle: &str) -> Vec<Rect> {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().contains(needle) => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn regression_split_terminal_text_never_paints_over_pane_header() {
+        let mut app = test_app();
+        app.fonts_ready = true;
+        let (a, _) = test_session(std::io::empty());
+        let (mut b, _) = test_session(std::io::empty());
+        b.processor.advance(&mut b.term, b"JUNOS-BANNER-LINE\r\n");
+        app.sessions.extend([a, b]);
+        app.split = true;
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input(), |ui| app.show(ui));
+        let out = ctx.run_ui(input(), |ui| app.show(ui));
+        let swap = text_rects(&out, "Swap");
+        let banner = text_rects(&out, "JUNOS-BANNER-LINE");
+        assert!(!swap.is_empty(), "split header controls must render");
+        assert!(!banner.is_empty(), "terminal text must render");
+        assert!(
+            banner[0].top() >= swap[0].bottom(),
+            "terminal row {:?} overlaps the pane header {:?}",
+            banner[0],
+            swap[0]
+        );
+    }
+
+    #[test]
+    fn regression_clicking_the_second_split_pane_does_not_swap_panes() {
+        let mut app = test_app();
+        for _ in 0..3 {
+            app.sessions.push(test_session(std::io::empty()).0);
+        }
+        let ids: Vec<u64> = app.sessions.iter().map(|s| s.id).collect();
+        app.split = true;
+        app.active = 0;
+        assert_eq!(app.resolve_split_panes(), Some((0, 1)));
+        // Focusing the right pane must keep the layout where it is.
+        app.focus_tab(1);
+        assert_eq!(app.resolve_split_panes(), Some((0, 1)));
+        app.focus_tab(0);
+        assert_eq!(app.resolve_split_panes(), Some((0, 1)));
+        // A hidden tab picked from the tab bar replaces the first pane only.
+        app.focus_tab(2);
+        assert_eq!(app.resolve_split_panes(), Some((2, 1)));
+        // Explicit swap and pane assignment are honoured.
+        app.apply_pane_actions(vec![PaneAction::Swap]);
+        assert_eq!(app.resolve_split_panes(), Some((1, 2)));
+        app.apply_pane_actions(vec![PaneAction::Assign(PaneKind::SplitSecondary, 0)]);
+        assert_eq!(app.split_panes, Some((ids[1], ids[0])));
+        // Panes follow their sessions when tabs are reordered.
+        app.move_tab(0, 2);
+        let (first, second) = app.resolve_split_panes().unwrap();
+        assert_eq!(app.sessions[first].id, ids[1]);
+        assert_eq!(app.sessions[second].id, ids[0]);
+    }
+
+    #[test]
+    fn grid_and_split_rects_fill_the_area_without_overlap() {
+        let area = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(900.0, 600.0));
+        for count in 1..=6 {
+            let rects = grid_rects(area, count, PANE_GAP);
+            assert_eq!(rects.len(), count);
+            for (i, a) in rects.iter().enumerate() {
+                assert!(area.expand(0.5).contains_rect(*a), "{count}: {a:?} escapes");
+                for b in rects.iter().skip(i + 1) {
+                    assert!(
+                        a.intersect(*b).area() <= 0.0 || !a.intersects(*b),
+                        "{count}: {a:?} overlaps {b:?}"
+                    );
+                }
+            }
+        }
+        // Three panes: no empty cell, last row stretches full width.
+        let three = grid_rects(area, 3, PANE_GAP);
+        assert!((three[2].width() - area.width()).abs() < 1.0);
+        for dir in [SplitDirection::Vertical, SplitDirection::Horizontal] {
+            let (a, d, b) = split_rects(area, dir, 0.5, 6.0);
+            assert!(!a.intersects(b));
+            assert!(area.expand(0.5).contains_rect(a) && area.expand(0.5).contains_rect(b));
+            assert!(d.width() > 0.0 && d.height() > 0.0);
+        }
+    }
+
+    #[test]
+    fn regression_hover_does_not_highlight_blank_cells() {
+        let (mut session, _) = test_session(std::io::empty());
+        session
+            .processor
+            .advance(&mut session.term, b"show route\r\n");
+        assert!(session.hover_word(0, 0).is_some());
+        assert_eq!(session.hover_word(0, 4), None, "space between words");
+        assert_eq!(session.hover_word(5, 10), None, "empty row");
+    }
+
+    /// Every non-ASCII symbol in UI code must exist in the bundled UI font,
+    /// otherwise it renders as an empty box ("tofu") on machines without extra
+    /// system fonts — exactly how the split-pane buttons looked.
+    #[test]
+    fn regression_ui_symbols_have_glyphs_in_the_bundled_font() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx, None);
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        let sources = [
+            ("main.rs", include_str!("main.rs")),
+            ("device_list.rs", include_str!("device_list.rs")),
+            ("ui_kit.rs", include_str!("ui_kit.rs")),
+            ("appearance.rs", include_str!("appearance.rs")),
+            (
+                "close_confirmation.rs",
+                include_str!("close_confirmation.rs"),
+            ),
+            ("command_input.rs", include_str!("command_input.rs")),
+            ("update.rs", include_str!("update.rs")),
+        ];
+        let mut missing = Vec::new();
+        ctx.fonts_mut(|fonts| {
+            for (name, source) in sources {
+                let code = source.split("#[cfg(test)]\nmod tests").next().unwrap();
+                for (line_no, line) in code.lines().enumerate() {
+                    let line = line.split("//").next().unwrap_or("");
+                    for ch in line.chars().filter(|c| !c.is_ascii()) {
+                        if !fonts.has_glyph(&FontId::proportional(13.0), ch) {
+                            missing.push(format!("{name}:{} {ch:?}", line_no + 1));
+                        }
+                    }
+                }
+            }
+        });
+        assert!(missing.is_empty(), "symbols without a glyph: {missing:?}");
+    }
+
+    #[test]
+    fn split_and_grid_fall_back_when_only_one_tab_is_open() {
+        let mut app = test_app();
+        app.fonts_ready = true;
+        app.sessions.push(test_session(std::io::empty()).0);
+        app.split = true;
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| app.show(ui),
+        );
+        assert!(!app.split && !app.grid);
     }
 
     #[test]

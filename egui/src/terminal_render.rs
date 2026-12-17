@@ -20,54 +20,72 @@ pub struct Paint<'a> {
     pub search_active_line: Option<i32>,
 }
 
-/// Find character-column match spans on a single line for plain or regex queries.
-pub fn find_line_spans(
-    text: &str,
-    query: &str,
-    case_sensitive: bool,
-    use_regex: bool,
-) -> Vec<(usize, usize)> {
-    if query.is_empty() {
-        return Vec::new();
+/// A compiled terminal search query. Build it once per frame or scan, never per
+/// line: compiling a regex for each of thousands of history rows stalls the UI.
+pub enum SearchMatcher {
+    Empty,
+    Plain { query: String, case_sensitive: bool },
+    Regex(Regex),
+}
+
+impl SearchMatcher {
+    pub fn new(query: &str, case_sensitive: bool, use_regex: bool) -> Self {
+        if query.is_empty() {
+            return Self::Empty;
+        }
+        if use_regex {
+            let pattern = if case_sensitive {
+                query.to_string()
+            } else {
+                format!("(?i){query}")
+            };
+            return match Regex::new(&pattern) {
+                Ok(re) => Self::Regex(re),
+                Err(_) => Self::Empty,
+            };
+        }
+        Self::Plain {
+            query: if case_sensitive {
+                query.to_string()
+            } else {
+                query.to_lowercase()
+            },
+            case_sensitive,
+        }
     }
-    if use_regex {
-        let pattern = if case_sensitive {
-            query.to_string()
-        } else {
-            format!("(?i){query}")
-        };
-        let Ok(re) = Regex::new(&pattern) else {
-            return Vec::new();
-        };
-        return re
-            .find_iter(text)
-            .filter(|m| m.end() > m.start())
-            .map(|m| {
-                let start = text[..m.start()].chars().count();
-                let len = text[m.start()..m.end()].chars().count();
-                (start, start + len.saturating_sub(1))
-            })
-            .collect();
+
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
     }
-    if case_sensitive {
-        text.match_indices(query)
-            .map(|(byte_start, matched)| {
-                let start = text[..byte_start].chars().count();
-                let len = matched.chars().count();
-                (start, start + len.saturating_sub(1))
-            })
-            .collect()
-    } else {
-        let lower_text = text.to_lowercase();
-        let lower_query = query.to_lowercase();
-        lower_text
-            .match_indices(&lower_query)
-            .map(|(byte_start, matched)| {
-                let start = lower_text[..byte_start].chars().count();
-                let len = matched.chars().count();
-                (start, start + len.saturating_sub(1))
-            })
-            .collect()
+
+    /// Character-column spans `(start, end_inclusive)` of every match.
+    pub fn spans(&self, text: &str) -> Vec<(usize, usize)> {
+        let char_span = |hay: &str, byte_start: usize, byte_end: usize| {
+            let start = hay[..byte_start].chars().count();
+            let len = hay[byte_start..byte_end].chars().count();
+            (start, start + len.saturating_sub(1))
+        };
+        match self {
+            Self::Empty => Vec::new(),
+            Self::Regex(re) => re
+                .find_iter(text)
+                .filter(|m| m.end() > m.start())
+                .map(|m| char_span(text, m.start(), m.end()))
+                .collect(),
+            Self::Plain {
+                query,
+                case_sensitive,
+            } => {
+                let hay = if *case_sensitive {
+                    std::borrow::Cow::Borrowed(text)
+                } else {
+                    std::borrow::Cow::Owned(text.to_lowercase())
+                };
+                hay.match_indices(query.as_str())
+                    .map(|(start, matched)| char_span(&hay, start, start + matched.len()))
+                    .collect()
+            }
+        }
     }
 }
 
@@ -115,6 +133,7 @@ pub fn paint(ui: &egui::Ui, session: &Session, opts: Paint<'_>) {
         .peekable();
     let mut row = Vec::with_capacity(session.cols);
     let mut run = String::with_capacity(session.cols);
+    let matcher = SearchMatcher::new(opts.search, opts.search_case, opts.search_regex);
     while let Some(first) = cells.next() {
         row.clear();
         let line = first.point.line;
@@ -133,7 +152,7 @@ pub fn paint(ui: &egui::Ui, session: &Session, opts: Paint<'_>) {
         }
         let text: String = row.iter().map(|(_, c)| c.c).collect();
         let mut marks = line_highlights(&text, opts.rules);
-        let search_spans = find_line_spans(&text, opts.search, opts.search_case, opts.search_regex);
+        let search_spans = matcher.spans(&text);
         let is_active_search_line = opts.search_active_line == Some(line.0);
         for &(start, end) in &search_spans {
             marks.push((
@@ -255,5 +274,29 @@ pub fn paint(ui: &egui::Ui, session: &Session, opts: Paint<'_>) {
                 Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 120)
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SearchMatcher;
+
+    #[test]
+    fn matcher_handles_case_regex_and_invalid_patterns() {
+        let text = "BGP peer 10.0.0.1 bgp";
+        assert_eq!(
+            SearchMatcher::new("bgp", false, false).spans(text),
+            vec![(0, 2), (18, 20)]
+        );
+        assert_eq!(
+            SearchMatcher::new("bgp", true, false).spans(text),
+            vec![(18, 20)]
+        );
+        assert_eq!(
+            SearchMatcher::new(r"10\.0\.0\.\d", false, true).spans(text),
+            vec![(9, 16)]
+        );
+        assert!(SearchMatcher::new("(", false, true).is_empty());
+        assert!(SearchMatcher::new("", false, false).spans(text).is_empty());
     }
 }
