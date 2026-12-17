@@ -307,6 +307,9 @@ struct Session {
     host_key_prompt_checked: bool,
     pending_interactive_fp: Option<String>,
     reconnect_tracker: session_stability::ReconnectTracker,
+    was_alt_screen: bool,
+    last_mouse_mode_probe: Option<Instant>,
+    last_mouse_or_focus_sent: Option<Instant>,
 }
 
 impl Session {
@@ -417,6 +420,76 @@ impl Session {
             host_key_prompt_checked: false,
             pending_interactive_fp: None,
             reconnect_tracker: session_stability::ReconnectTracker::new(),
+            was_alt_screen: false,
+            last_mouse_mode_probe: None,
+            last_mouse_or_focus_sent: None,
+        }
+    }
+
+    /// Clear stuck xterm mouse (`1000`–`1006`) and focus (`1004`) reporting modes
+    /// locally without writing anything to the PTY or killing the process.
+    fn reset_pointer_and_focus_modes(&mut self) {
+        self.processor.advance(
+            &mut self.term,
+            b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1004l",
+        );
+        self.mouse_cell = None;
+        self.last_mouse_or_focus_sent = None;
+    }
+
+    /// Manual escape hatch (like SecureCRT/WezTerm Reset Terminal): resets stuck
+    /// mouse, focus, alternate screen, bracketed paste, cursor-key, and SGR modes.
+    fn reset_terminal_modes(&mut self) {
+        self.processor.advance(
+            &mut self.term,
+            b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1004l\x1b[?1049l\x1b[?2004l\x1b[?25h\x1b[?1l\x1b[0m",
+        );
+        self.mouse_cell = None;
+        self.last_mouse_or_focus_sent = None;
+        self.was_alt_screen = false;
+    }
+
+    /// Reconcile stuck mouse/focus reporting modes when a TUI exits alternate
+    /// screen, a local shell returns to its idle prompt, or the PTY switches to
+    /// cooked/echo mode (e.g. `python3 server.py` after a crashed TUI).
+    fn reconcile_pointer_modes(&mut self, force_probe: bool) {
+        let mode = *self.term.mode();
+        let is_alt = mode.contains(TermMode::ALT_SCREEN);
+        if self.was_alt_screen && !is_alt {
+            self.reset_pointer_and_focus_modes();
+        }
+        self.was_alt_screen = is_alt;
+
+        let mode_after = *self.term.mode();
+        if !mode_after.intersects(TermMode::MOUSE_MODE | TermMode::FOCUS_IN_OUT) {
+            return;
+        }
+        if self.exited {
+            self.reset_pointer_and_focus_modes();
+            return;
+        }
+        let now = Instant::now();
+        let should_probe = force_probe
+            || self
+                .last_mouse_mode_probe
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(120));
+        if !should_probe {
+            return;
+        }
+        self.last_mouse_mode_probe = Some(now);
+        if !self.provider.accepts_terminal_mouse_reports()
+            || (matches!(self.origin, Origin::Local) && !self.provider.has_running_command())
+        {
+            self.reset_pointer_and_focus_modes();
+        }
+    }
+
+    fn write_pointer_or_focus(&mut self, bytes: &[u8]) {
+        if self.exited {
+            return;
+        }
+        if self.write(bytes).is_ok() {
+            self.last_mouse_or_focus_sent = Some(Instant::now());
         }
     }
 
@@ -773,6 +846,15 @@ impl Session {
                 break;
             };
             received = true;
+            if self
+                .last_mouse_or_focus_sent
+                .is_some_and(|t| t.elapsed() <= Duration::from_millis(300))
+                && chunk
+                    .windows(4)
+                    .any(|w| w == b"^[[<" || w == b"^[[I" || w == b"^[[O")
+            {
+                self.reset_pointer_and_focus_modes();
+            }
             let abs_before =
                 self.term.history_size() as i64 + self.term.grid().cursor.point.line.0 as i64;
             self.processor.advance(&mut self.term, &chunk);
@@ -802,6 +884,7 @@ impl Session {
             self.exited = true;
             self.ended_at.get_or_insert_with(Instant::now);
         }
+        self.reconcile_pointer_modes(false);
         if let Some(ref kw) = matched_alert {
             self.alert_hit = Some(kw.clone());
         }
@@ -5400,6 +5483,8 @@ impl App {
             });
         }
 
+        self.sessions[active].reconcile_pointer_modes(false);
+
         // DECSET 1004 focus reporting, expected by vim/neovim, tmux and
         // shell-integration scripts.
         let focused = resp.has_focus();
@@ -5408,9 +5493,9 @@ impl App {
             .mode()
             .contains(TermMode::FOCUS_IN_OUT);
         let previous_focus = self.sessions[active].reported_focus;
-        if wants_focus && focused != previous_focus {
+        if wants_focus && focused != previous_focus && !self.sessions[active].exited {
             let sequence: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
-            let _ = self.sessions[active].write(sequence);
+            self.sessions[active].write_pointer_or_focus(sequence);
         }
         self.sessions[active].reported_focus = focused;
 
@@ -5454,7 +5539,7 @@ impl App {
                     let steps = ((delta.abs() / 40.0).ceil() as usize).clamp(1, 3);
                     let sequence = mouse_sequence(button, column, row, false, sgr_mouse, &ctx);
                     for _ in 0..steps {
-                        let _ = self.sessions[active].write(&sequence);
+                        self.sessions[active].write_pointer_or_focus(&sequence);
                     }
                 }
             } else if delta != 0.0
@@ -5480,13 +5565,13 @@ impl App {
             }
         }
         if let Some(pos) = pointer_pos {
-            if pointer.primary_pressed() && grid.contains(pos) {
+            if pointer.primary_pressed() && resp.hovered() && grid.contains(pos) {
                 resp.request_focus();
                 self.active = active;
                 if report_mouse {
                     let (column, row) = cell_of(pos);
                     let sequence = mouse_sequence(0, column, row, false, sgr_mouse, &ctx);
-                    let _ = self.sessions[active].write(&sequence);
+                    self.sessions[active].write_pointer_or_focus(&sequence);
                 } else {
                     let session = &mut self.sessions[active];
                     let cell = cell_at(pos, display_offset);
@@ -5504,7 +5589,9 @@ impl App {
                 }
             }
             if report_mouse
+                && resp.hovered()
                 && grid.contains(pos)
+                && (focused || pointer.primary_down())
                 && (mode.contains(TermMode::MOUSE_MOTION)
                     || (mode.contains(TermMode::MOUSE_DRAG) && pointer.primary_down()))
             {
@@ -5513,9 +5600,9 @@ impl App {
                     self.sessions[active].mouse_cell = Some((column, row));
                     let button = if pointer.primary_down() { 32 } else { 32 + 3 };
                     let sequence = mouse_sequence(button, column, row, false, sgr_mouse, &ctx);
-                    let _ = self.sessions[active].write(&sequence);
+                    self.sessions[active].write_pointer_or_focus(&sequence);
                 }
-            } else if !grid.contains(pos) {
+            } else if !resp.hovered() || !grid.contains(pos) {
                 self.sessions[active].mouse_cell = None;
             }
             if self.sessions[active].selecting {
@@ -5544,10 +5631,10 @@ impl App {
                 session.sel_head = Some(cell_at(pos, display_offset));
             }
             if pointer.primary_released() {
-                if report_mouse {
+                if report_mouse && resp.hovered() && grid.contains(pos) {
                     let (column, row) = cell_of(pos);
                     let sequence = mouse_sequence(0, column, row, true, sgr_mouse, &ctx);
-                    let _ = self.sessions[active].write(&sequence);
+                    self.sessions[active].write_pointer_or_focus(&sequence);
                 } else if self.sessions[active].selecting {
                     let session = &mut self.sessions[active];
                     session.selecting = false;
@@ -6001,6 +6088,7 @@ impl App {
         let mut menu_hint_mode = false;
         let mut menu_clear = false;
         let mut menu_send_clear = false;
+        let mut menu_reset_modes = false;
         let mut menu_open_sftp = false;
         let mut menu_toggle_log = false;
         let is_ssh_tab = matches!(self.sessions[active].origin, Origin::Ssh(_));
@@ -6121,6 +6209,13 @@ impl App {
                 menu_open_sftp = true;
                 ui.close();
             }
+            if ui
+                .button("Reset terminal modes (fix stuck mouse/cursor)")
+                .clicked()
+            {
+                menu_reset_modes = true;
+                ui.close();
+            }
             if ui.button("Send Clear (Ctrl+L)").clicked() {
                 menu_send_clear = true;
                 ui.close();
@@ -6233,6 +6328,10 @@ impl App {
         }
         if menu_open_sftp {
             self.open_sftp_for_tab(active);
+        }
+        if menu_reset_modes {
+            self.sessions[active].reset_terminal_modes();
+            self.toast = Some(("Reset terminal modes".into(), Instant::now()));
         }
         if menu_send_clear {
             self.write_terminal_input(active, &[0x0c]);
@@ -8463,6 +8562,14 @@ impl App {
                 action: PaletteAction::RestoreLastSession,
             },
             PaletteEntry {
+                category: "Session",
+                title: "Reset terminal modes (fix stuck mouse/cursor)".into(),
+                detail: "Clear stuck mouse reporting, focus, alt-screen, and bracketed paste"
+                    .into(),
+                shortcut: "",
+                action: PaletteAction::ResetTerminalModes,
+            },
+            PaletteEntry {
                 category: "Tools",
                 title: "SSH Tunnels (L / R / D)".into(),
                 detail: "Manage port forwarding tunnels".into(),
@@ -8728,6 +8835,12 @@ impl App {
             }
             PaletteAction::RestoreLastSession => {
                 self.restore_crash_recovery_snapshot();
+            }
+            PaletteAction::ResetTerminalModes => {
+                if let Some(sess) = self.sessions.get_mut(self.active) {
+                    sess.reset_terminal_modes();
+                    self.toast = Some(("Reset terminal modes".into(), Instant::now()));
+                }
             }
             PaletteAction::FocusTab(idx) => self.focus_tab(idx),
             PaletteAction::ConnectDevice(idx) => {
@@ -20012,5 +20125,43 @@ mod tests {
         assert_eq!(app.sessions.len(), 2);
         assert!(app.split);
         assert_eq!(app.split_dir, SplitDirection::Horizontal);
+    }
+
+    #[test]
+    fn stuck_mouse_and_focus_modes_auto_clear_on_alt_screen_exit_idle_shell_and_echo() {
+        // 1. Leaving ALT_SCREEN without disabling mouse/focus clears them automatically.
+        let (mut sess, _) = test_session(std::io::empty());
+        sess.processor.advance(
+            &mut sess.term,
+            b"\x1b[?1049h\x1b[?1000h\x1b[?1003h\x1b[?1006h\x1b[?1004h",
+        );
+        sess.reconcile_pointer_modes(true);
+        assert!(sess.term.mode().intersects(TermMode::MOUSE_MODE));
+        assert!(sess.term.mode().contains(TermMode::FOCUS_IN_OUT));
+
+        sess.processor.advance(&mut sess.term, b"\x1b[?1049l");
+        sess.reconcile_pointer_modes(true);
+        assert!(!sess.term.mode().intersects(TermMode::MOUSE_MODE));
+        assert!(!sess.term.mode().contains(TermMode::FOCUS_IN_OUT));
+
+        // 2. Idle local shell prompt clears stuck inline-TUI mouse/focus modes.
+        let mut idle = idle_test_session();
+        idle.processor
+            .advance(&mut idle.term, b"\x1b[?1003h\x1b[?1006h\x1b[?1004h");
+        assert!(idle.term.mode().intersects(TermMode::MOUSE_MODE));
+        idle.reconcile_pointer_modes(true);
+        assert!(!idle.term.mode().intersects(TermMode::MOUSE_MODE));
+        assert!(!idle.term.mode().contains(TermMode::FOCUS_IN_OUT));
+
+        // 3. Remote SSH echoed `^[[<35;10;10M` right after a mouse report auto-disables stuck mode.
+        let (mut remote, _) = test_session(std::io::Cursor::new(b"^[[<35;10;10M".to_vec()));
+        remote
+            .processor
+            .advance(&mut remote.term, b"\x1b[?1003h\x1b[?1006h\x1b[?1004h");
+        remote.last_mouse_or_focus_sent = Some(Instant::now());
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = remote.pump_with_alerts(&[], false);
+        assert!(!remote.term.mode().intersects(TermMode::MOUSE_MODE));
+        assert!(!remote.term.mode().contains(TermMode::FOCUS_IN_OUT));
     }
 }

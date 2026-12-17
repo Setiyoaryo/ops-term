@@ -45,6 +45,12 @@ pub trait ConnectionProvider: Send + Sync {
     fn has_running_command(&self) -> bool {
         true
     }
+    /// Whether the underlying PTY is in raw/no-echo mode capable of consuming
+    /// xterm mouse (`1000`/`1002`/`1003`/`1006`) or focus (`1004`) escape reports
+    /// without echoing literal `^[[<35;...M` / `^[[I` garbage onto the screen.
+    fn accepts_terminal_mouse_reports(&self) -> bool {
+        true
+    }
     /// Whether configured automatic credential answers are still pending.
     /// False does not prove authentication succeeded: post-login automation must
     /// also observe a real CLI prompt. UI adapters must cache worker results.
@@ -229,6 +235,28 @@ impl ConnectionProvider for PtySession {
             {
                 true // No portable background-job / exec detection.
             }
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
+    fn accepts_terminal_mouse_reports(&self) -> bool {
+        if !self.alive.load(Ordering::Acquire) {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            let Some(master) = self.master.try_lock() else {
+                return true;
+            };
+            let termios = master.get_termios();
+            drop(master);
+            let Some(termios) = termios else {
+                return true;
+            };
+            termios.local_flags.bits() & (libc::ICANON | libc::ECHO) == 0
         }
         #[cfg(not(unix))]
         {

@@ -52,6 +52,7 @@ pub enum PaletteAction {
     ToggleButtonBar,
     OpenActiveTabSftp,
     RestoreLastSession,
+    ResetTerminalModes,
     FocusTab(usize),
     ConnectDevice(usize),
     RunCommand(usize),
