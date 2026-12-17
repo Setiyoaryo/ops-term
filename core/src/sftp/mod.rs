@@ -40,6 +40,10 @@ impl Drop for AskpassCleanup {
 }
 
 fn run_batch(spec: &SshSpec, commands: &[String]) -> AppResult<String> {
+    run_batch_timeout(spec, commands, Duration::from_secs(30))
+}
+
+fn run_batch_timeout(spec: &SshSpec, commands: &[String], timeout: Duration) -> AppResult<String> {
     let argv = security::build_sftp_batch_argv(spec)?;
     let input = format!("{}\nbye\n", commands.join("\n"));
     if input.len() > 64 * 1024 {
@@ -53,7 +57,7 @@ fn run_batch(spec: &SshSpec, commands: &[String]) -> AppResult<String> {
         &mut command,
         spec.password.as_deref(),
     ));
-    let output = process::run(command, input.as_bytes(), Duration::from_secs(30))?;
+    let output = process::run(command, input.as_bytes(), timeout)?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -144,6 +148,93 @@ pub fn rename(spec: &SshSpec, from: &str, to: &str) -> AppResult<()> {
     require_path(to)?;
     run_batch(spec, &[format!("rename {} {}", quote(from), quote(to))])?;
     Ok(())
+}
+
+pub fn upload(spec: &SshSpec, local: &str, remote: &str) -> AppResult<()> {
+    require_path(local)?;
+    require_path(remote)?;
+    run_batch_timeout(
+        spec,
+        &[format!("put {} {}", quote(local), quote(remote))],
+        Duration::from_secs(300),
+    )?;
+    Ok(())
+}
+
+pub fn download(spec: &SshSpec, remote: &str, local: &str) -> AppResult<()> {
+    require_path(remote)?;
+    require_path(local)?;
+    run_batch_timeout(
+        spec,
+        &[format!("get {} {}", quote(remote), quote(local))],
+        Duration::from_secs(300),
+    )?;
+    Ok(())
+}
+
+struct PrivateScratchDir(std::path::PathBuf);
+
+impl PrivateScratchDir {
+    fn create() -> AppResult<Self> {
+        let dir = std::env::temp_dir().join(format!("opsterm-sftp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(AppError::Io)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(AppError::Io)?;
+        }
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for PrivateScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Download a remote UTF-8 text file up to `max_bytes` into memory via a private
+/// `0700` scratch directory that is wiped immediately on return.
+pub fn read_text_limited(spec: &SshSpec, remote: &str, max_bytes: usize) -> AppResult<String> {
+    require_path(remote)?;
+    let scratch = PrivateScratchDir::create()?;
+    let file_path = scratch.0.join("remote.txt");
+    let local_str = file_path.to_string_lossy().into_owned();
+    download(spec, remote, &local_str)?;
+    let meta = std::fs::metadata(&file_path).map_err(AppError::Io)?;
+    if meta.len() > max_bytes as u64 {
+        return Err(AppError::Validation(format!(
+            "Remote file is {} bytes (quick edit limit is {} KiB).",
+            meta.len(),
+            max_bytes / 1024
+        )));
+    }
+    let bytes = std::fs::read(&file_path).map_err(AppError::Io)?;
+    String::from_utf8(bytes)
+        .map_err(|_| AppError::Validation("Remote file is binary or non-UTF-8.".into()))
+}
+
+/// Upload in-memory UTF-8 text to `remote` via a `0600` file inside a `0700` scratch dir.
+pub fn write_text_atomic(spec: &SshSpec, remote: &str, content: &str) -> AppResult<()> {
+    require_path(remote)?;
+    let scratch = PrivateScratchDir::create()?;
+    let file_path = scratch.0.join("upload.txt");
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&file_path).map_err(AppError::Io)?;
+        f.write_all(content.as_bytes()).map_err(AppError::Io)?;
+        f.sync_all().map_err(AppError::Io)?;
+    }
+    let local_str = file_path.to_string_lossy().into_owned();
+    upload(spec, &local_str, remote)
 }
 
 fn require_path(path: &str) -> AppResult<()> {

@@ -110,7 +110,12 @@ fn text_run(
     run.clear();
 }
 
+#[cfg(test)]
 pub fn paint(ui: &egui::Ui, session: &Session, opts: Paint<'_>) {
+    paint_ex(ui, session, opts, false);
+}
+
+pub fn paint_ex(ui: &egui::Ui, session: &Session, opts: Paint<'_>, smart_cli: bool) {
     let viewport = Rect::from_min_size(
         opts.origin,
         Vec2::new(
@@ -151,7 +156,12 @@ pub fn paint(ui: &egui::Ui, session: &Session, opts: Paint<'_>) {
             continue;
         }
         let text: String = row.iter().map(|(_, c)| c.c).collect();
-        let mut marks = line_highlights(&text, opts.rules);
+        let mut marks = if smart_cli {
+            crate::cli_intel::smart_cli_highlights(&text, &theme)
+        } else {
+            Vec::new()
+        };
+        marks.extend(line_highlights(&text, opts.rules));
         let search_spans = matcher.spans(&text);
         let is_active_search_line = opts.search_active_line == Some(line.0);
         for &(start, end) in &search_spans {

@@ -13,6 +13,28 @@ pub fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
+/// Current local wall-clock time as fixed 8-byte ASCII `HH:MM:SS` (zero heap allocation).
+pub fn now_local_hms() -> [u8; 8] {
+    use chrono::Timelike;
+    let now = chrono::Local::now();
+    let (h, m, s) = (now.hour() as u8, now.minute() as u8, now.second() as u8);
+    [
+        b'0' + (h / 10) % 10,
+        b'0' + (h % 10),
+        b':',
+        b'0' + (m / 10) % 10,
+        b'0' + (m % 10),
+        b':',
+        b'0' + (s / 10) % 10,
+        b'0' + (s % 10),
+    ]
+}
+
+/// Current local wall-clock time as `"HH:MM:SS"`.
+pub fn now_local_hms_string() -> String {
+    String::from_utf8_lossy(&now_local_hms()).into_owned()
+}
+
 /// A folder in the saved-session tree. `parent_id` NULL means top level.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

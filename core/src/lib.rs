@@ -9,6 +9,7 @@ pub mod backup;
 pub mod credential;
 pub mod domain;
 pub mod error;
+pub mod host_trust;
 pub mod logging;
 pub mod platform;
 pub mod providers;

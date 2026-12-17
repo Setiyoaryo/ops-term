@@ -27,6 +27,7 @@ pub enum Action {
     PickFolder(usize),
     ConnectFolder(String),
     ConnectFolderGrid(String),
+    AuditFolder(String),
     NewSubfolder(String),
     RenameFolder(String),
     DeleteFolder(String),
@@ -417,6 +418,13 @@ fn folder_node(
                     .clicked()
             {
                 action = Some(Action::ConnectFolderGrid(folder.id.clone()));
+                ui.close();
+            }
+            if ui
+                .button(format!("Parallel Batch Audit ({count})…"))
+                .clicked()
+            {
+                action = Some(Action::AuditFolder(folder.id.clone()));
                 ui.close();
             }
             ui.separator();

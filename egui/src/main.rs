@@ -31,12 +31,14 @@ use opsterm_core::domain::{
 };
 use opsterm_core::providers::ConnectionProvider;
 use opsterm_core::sftp::SftpEntry;
+use opsterm_core::storage::Database;
 use opsterm_core::tunnel::{TunnelManager, TunnelSpec};
 use opsterm_core::vault::{self, Vault};
-use opsterm_core::{security, storage::Database};
 
 mod appearance;
 mod background;
+mod batch_audit;
+mod cli_intel;
 mod close_confirmation;
 mod command_input;
 mod command_palette;
@@ -45,6 +47,8 @@ mod device_list;
 mod display_backend;
 mod distribution;
 mod net_tools;
+mod netbox_sync;
+mod noc_diff;
 mod quick_connect;
 mod remote_files;
 mod repaint;
@@ -52,6 +56,7 @@ mod responsiveness;
 mod session_io;
 mod session_startup;
 mod single_instance;
+mod ssh_trust;
 mod startup;
 mod terminal_render;
 mod ui_kit;
@@ -293,6 +298,8 @@ struct Session {
     io_status: Option<session_io::Status>,
     startup_pager: Option<session_startup::Pager>,
     output_bytes: u64,
+    alert_hit: Option<String>,
+    line_timestamps: HashMap<i64, [u8; 8]>,
 }
 
 impl Session {
@@ -393,6 +400,8 @@ impl Session {
             io_status: None,
             startup_pager: None,
             output_bytes: 0,
+            alert_hit: None,
+            line_timestamps: HashMap::new(),
         }
     }
 
@@ -578,6 +587,10 @@ impl Session {
 
     /// Extract the full scrollback + visible screen as plain text for copy/export.
     fn full_scrollback_text(&self) -> String {
+        self.scrollback_lines_vec().join("\n")
+    }
+
+    fn scrollback_lines_vec(&self) -> Vec<String> {
         let history = self.term.history_size() as i32;
         let mut lines = Vec::with_capacity((history + self.rows as i32).max(0) as usize);
         for line in (-history)..(self.rows as i32) {
@@ -590,16 +603,89 @@ impl Session {
         while lines.last().is_some_and(|l| l.is_empty()) {
             lines.pop();
         }
-        lines.join("\n")
+        lines
+    }
+
+    fn timestamp_for_line(&self, line: i32) -> Option<&str> {
+        let abs = self.term.history_size() as i64 + line as i64;
+        self.line_timestamps
+            .get(&abs)
+            .and_then(|b| std::str::from_utf8(b).ok())
+    }
+
+    fn scrollback_with_timestamps(&self) -> String {
+        let history = self.term.history_size() as i32;
+        let mut lines = Vec::with_capacity((history + self.rows as i32).max(0) as usize);
+        for line in (-history)..(self.rows as i32) {
+            let row = self.term.bounds_to_string(
+                Point::new(Line(line), Column(0)),
+                Point::new(Line(line), Column(self.cols.saturating_sub(1))),
+            );
+            let trimmed = row.trim_end_matches(' ');
+            let ts = self.timestamp_for_line(line).unwrap_or("        ");
+            lines.push((trimmed.is_empty(), format!("[{ts}] {trimmed}")));
+        }
+        while lines.last().is_some_and(|(empty, _)| *empty) {
+            lines.pop();
+        }
+        lines
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn prompt_lines(&self) -> Vec<i32> {
+        if self.cols == 0 {
+            return Vec::new();
+        }
+        let history = self.term.history_size() as i32;
+        let mut out = Vec::new();
+        for line in (-history)..(self.rows as i32) {
+            let row = self.term.bounds_to_string(
+                Point::new(Line(line), Column(0)),
+                Point::new(Line(line), Column(self.cols.saturating_sub(1))),
+            );
+            if cli_intel::is_prompt_line(&row) {
+                out.push(line);
+            }
+        }
+        out
+    }
+
+    fn last_command_output(&self) -> Option<String> {
+        cli_intel::extract_last_command_block(&self.scrollback_lines_vec())
+    }
+
+    fn visible_rows_for_hints(&self) -> Vec<(usize, String)> {
+        if self.cols == 0 || self.rows == 0 {
+            return Vec::new();
+        }
+        let offset = self.term.renderable_content().display_offset as i32;
+        let mut rows = Vec::with_capacity(self.rows);
+        for screen_row in 0..self.rows {
+            let line = screen_row as i32 - offset;
+            let text = self.term.bounds_to_string(
+                Point::new(Line(line), Column(0)),
+                Point::new(Line(line), Column(self.cols.saturating_sub(1))),
+            );
+            rows.push((screen_row, text));
+        }
+        rows
     }
 
     fn provider(&self) -> Arc<dyn ConnectionProvider> {
         self.provider.clone()
     }
 
+    #[cfg(test)]
     fn pump(&mut self) {
+        let _ = self.pump_with_alerts(&[], false);
+    }
+
+    fn pump_with_alerts(&mut self, triggers: &[String], alerts_enabled: bool) -> Option<String> {
         if self.opening {
-            return;
+            return None;
         }
         if let Some(error) = self
             .io_status
@@ -610,25 +696,45 @@ impl Session {
         }
         let started = Instant::now();
         let mut received = false;
+        let mut matched_alert: Option<String> = None;
+        let hms = opsterm_core::domain::now_local_hms();
         for _ in 0..8 {
             let Ok(chunk) = self.rx.try_recv() else {
                 break;
             };
             received = true;
+            let abs_before =
+                self.term.history_size() as i64 + self.term.grid().cursor.point.line.0 as i64;
             self.processor.advance(&mut self.term, &chunk);
+            let abs_after =
+                self.term.history_size() as i64 + self.term.grid().cursor.point.line.0 as i64;
+            let lo = abs_before.min(abs_after);
+            let hi = abs_before.max(abs_after);
+            for abs_line in lo..=hi {
+                self.line_timestamps.entry(abs_line).or_insert(hms);
+            }
+            if alerts_enabled && matched_alert.is_none() {
+                matched_alert = cli_intel::match_alert_trigger(&chunk, triggers);
+            }
             self.output_bytes = self.output_bytes.saturating_add(chunk.len() as u64);
             if started.elapsed() >= Duration::from_millis(1) {
                 break;
             }
         }
-        // A finite burst may leave queued chunks after the reader's last wake.
-        // Keep draining on the next frame rather than waiting for the idle clock.
         if received {
+            let min_keep = self.term.history_size() as i64 - SCROLLBACK_LINES as i64 - 64;
+            if self.line_timestamps.len() > SCROLLBACK_LINES + 256 {
+                self.line_timestamps.retain(|&k, _| k >= min_keep);
+            }
             self.wake.output_ready();
         }
         if !self.provider.is_alive() {
             self.exited = true;
         }
+        if let Some(ref kw) = matched_alert {
+            self.alert_hit = Some(kw.clone());
+        }
+        matched_alert
     }
 
     fn scroll_by_pixels(&mut self, pixels: f32, cell_height: f32) {
@@ -1212,6 +1318,24 @@ struct UiSettings {
     highlight_rules: Option<Vec<(String, [u8; 3], bool)>>,
     #[serde(default)]
     highlight: Option<bool>,
+    #[serde(default = "default_true")]
+    smart_cli_highlight: bool,
+    #[serde(default)]
+    show_timestamps: bool,
+    #[serde(default = "default_true")]
+    live_alerts_enabled: bool,
+    #[serde(default = "cli_intel::default_alert_triggers")]
+    alert_triggers: Vec<String>,
+    #[serde(default)]
+    netbox_url: String,
+    #[serde(default)]
+    netbox_allow_http: bool,
+    #[serde(default)]
+    netbox_default_user: String,
+    #[serde(default)]
+    netbox_default_cred: String,
+    #[serde(default)]
+    sftp_download_dir: String,
 }
 
 impl Default for UiSettings {
@@ -1234,6 +1358,15 @@ impl Default for UiSettings {
             ssh_connect_timeout_secs: default_connect_timeout_secs(),
             highlight_rules: None,
             highlight: None,
+            smart_cli_highlight: true,
+            show_timestamps: false,
+            live_alerts_enabled: true,
+            alert_triggers: cli_intel::default_alert_triggers(),
+            netbox_url: String::new(),
+            netbox_allow_http: false,
+            netbox_default_user: String::new(),
+            netbox_default_cred: String::new(),
+            sftp_download_dir: String::new(),
         }
     }
 }
@@ -1472,6 +1605,20 @@ struct App {
     tab_x: HashMap<u64, f32>,
     tab_rename: Option<TabRenameState>,
     toast: Option<(String, Instant)>,
+    smart_cli_highlight: bool,
+    show_timestamps: bool,
+    live_alerts_enabled: bool,
+    alert_triggers: Vec<String>,
+    alert_new_trigger: String,
+    diff_window: noc_diff::DiffWindowState,
+    hint_mode: Option<cli_intel::HintModeState>,
+    host_key_prompt: Option<ssh_trust::HostKeyPromptState>,
+    known_hosts_mgr: ssh_trust::KnownHostsManagerState,
+    ssh_config_import: ssh_trust::SshConfigImportState,
+    netbox_sync: netbox_sync::NetboxSyncState,
+    batch_audit: batch_audit::BatchAuditState,
+    sftp_transfers: remote_files::TransferQueue,
+    sftp_editor: Option<remote_files::RemoteFileEditor>,
 }
 
 fn truncate_label(value: &str, max: usize) -> String {
@@ -1749,6 +1896,20 @@ impl App {
             tab_x: HashMap::new(),
             tab_rename: None,
             toast: None,
+            smart_cli_highlight: true,
+            show_timestamps: false,
+            live_alerts_enabled: true,
+            alert_triggers: cli_intel::default_alert_triggers(),
+            alert_new_trigger: String::new(),
+            diff_window: noc_diff::DiffWindowState::default(),
+            hint_mode: None,
+            host_key_prompt: None,
+            known_hosts_mgr: ssh_trust::KnownHostsManagerState::default(),
+            ssh_config_import: ssh_trust::SshConfigImportState::default(),
+            netbox_sync: netbox_sync::NetboxSyncState::default(),
+            batch_audit: batch_audit::BatchAuditState::default(),
+            sftp_transfers: remote_files::TransferQueue::default(),
+            sftp_editor: None,
         };
         app.commands = app.db.list_commands().unwrap_or_default();
         app.refresh_folders();
@@ -1780,6 +1941,25 @@ impl App {
         if let Some(highlight) = settings.highlight {
             self.highlight = highlight;
         }
+        self.smart_cli_highlight = settings.smart_cli_highlight;
+        self.show_timestamps = settings.show_timestamps;
+        self.live_alerts_enabled = settings.live_alerts_enabled;
+        if !settings.alert_triggers.is_empty() {
+            self.alert_triggers.clone_from(&settings.alert_triggers);
+        }
+        self.netbox_sync.base_url.clone_from(&settings.netbox_url);
+        self.netbox_sync.allow_http_private = settings.netbox_allow_http;
+        self.netbox_sync
+            .default_username
+            .clone_from(&settings.netbox_default_user);
+        self.netbox_sync
+            .default_credential_ref
+            .clone_from(&settings.netbox_default_cred);
+        if !settings.sftp_download_dir.trim().is_empty() {
+            self.sftp_transfers
+                .download_dir
+                .clone_from(&settings.sftp_download_dir);
+        }
         self.ui_settings = settings;
         self.ui_settings
             .terminal_appearance
@@ -1809,6 +1989,15 @@ impl App {
         self.ui_settings.sidebar_visible = self.show_sidebar;
         self.ui_settings.highlight_rules = Some(self.hl_rules.clone());
         self.ui_settings.highlight = Some(self.highlight);
+        self.ui_settings.smart_cli_highlight = self.smart_cli_highlight;
+        self.ui_settings.show_timestamps = self.show_timestamps;
+        self.ui_settings.live_alerts_enabled = self.live_alerts_enabled;
+        self.ui_settings.alert_triggers = self.alert_triggers.clone();
+        self.ui_settings.netbox_url = self.netbox_sync.base_url.clone();
+        self.ui_settings.netbox_allow_http = self.netbox_sync.allow_http_private;
+        self.ui_settings.netbox_default_user = self.netbox_sync.default_username.clone();
+        self.ui_settings.netbox_default_cred = self.netbox_sync.default_credential_ref.clone();
+        self.ui_settings.sftp_download_dir = self.sftp_transfers.download_dir.clone();
         let _ = self.db.save_named_setting("ui.egui", &self.ui_settings);
     }
 
@@ -3870,7 +4059,17 @@ impl App {
             let mut opened = match result {
                 Ok(provider) => provider,
                 Err(e) => {
-                    self.flash = format!("{}: {e}", pending.request.title);
+                    let err_str = e.to_string();
+                    self.flash = format!("{}: {err_str}", pending.request.title);
+                    if let Origin::Ssh(ref spec) = pending.request.origin {
+                        if opsterm_core::host_trust::looks_like_host_key_failure(&err_str) {
+                            self.host_key_prompt = Some(ssh_trust::HostKeyPromptState::start(
+                                spec.host.clone(),
+                                spec.port,
+                                pending.request.target,
+                            ));
+                        }
+                    }
                     if let Some(tab) = self
                         .sessions
                         .iter_mut()
@@ -3879,7 +4078,7 @@ impl App {
                         tab.opening = false;
                         tab.exited = true;
                         tab.reconnect_tried = true;
-                        tab.connection_error = Some(e.to_string());
+                        tab.connection_error = Some(err_str);
                     }
                     continue;
                 }
@@ -4651,17 +4850,36 @@ impl App {
             .clone()
         {
             let idx = idx.min(self.sessions.len() - 1);
+            let ssh_target = match &self.sessions[idx].origin {
+                Origin::Ssh(spec) => Some((spec.host.clone(), spec.port, self.sessions[idx].id)),
+                _ => None,
+            };
             let mut retry = false;
+            let mut probe_hk = None;
             ui.vertical_centered(|ui| {
                 ui.add_space((ui.available_height() * 0.30).max(12.0));
                 ui.heading("Connection failed");
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new(error).color(muted()));
+                ui.label(egui::RichText::new(&error).color(muted()));
                 ui.add_space(12.0);
-                retry = ui.button("Try again").clicked();
+                ui.horizontal(|ui| {
+                    retry = ui.button("Try again").clicked();
+                    if let Some((ref host, port, sid)) = ssh_target {
+                        if ui
+                            .add(primary_button("Inspect / Trust Host Key…"))
+                            .clicked()
+                        {
+                            probe_hk = Some((host.clone(), port, sid));
+                        }
+                    }
+                });
             });
             if retry {
                 self.reconnect_at(idx);
+            }
+            if let Some((host, port, sid)) = probe_hk {
+                self.host_key_prompt =
+                    Some(ssh_trust::HostKeyPromptState::start(host, port, Some(sid)));
             }
             return;
         }
@@ -4679,7 +4897,13 @@ impl App {
             17.0
         };
         let avail = ui.available_size();
-        let cols = ((avail.x / cell_w).floor() as usize).clamp(2, 400);
+        let gutter_w = if self.show_timestamps && avail.x >= 220.0 {
+            66.0
+        } else {
+            0.0
+        };
+        let cols =
+            (((avail.x - gutter_w).max(cell_w * 2.0) / cell_w).floor() as usize).clamp(2, 400);
         let rows = ((avail.y / cell_h).floor() as usize).clamp(1, 200);
 
         self.sessions[active].resize(cols, rows);
@@ -4688,12 +4912,17 @@ impl App {
 
         // Place the grid where the next widget goes (below any pane header or
         // find bar), never at the top of the parent, or it paints over them.
-        let origin = ui.available_rect_before_wrap().min;
+        let raw_origin = ui.available_rect_before_wrap().min;
+        let origin = Pos2::new(raw_origin.x + gutter_w, raw_origin.y);
+        let full_rect = Rect::from_min_size(
+            raw_origin,
+            Vec2::new(gutter_w + cols as f32 * cell_w, rows as f32 * cell_h),
+        );
         let grid = Rect::from_min_size(
             origin,
             Vec2::new(cols as f32 * cell_w, rows as f32 * cell_h),
         );
-        let resp = ui.allocate_rect(grid, egui::Sense::click_and_drag());
+        let resp = ui.allocate_rect(full_rect, egui::Sense::click_and_drag());
         if !self.close_input_blocked
             && self.connect_palette.is_none()
             && active == self.active
@@ -4928,7 +5157,34 @@ impl App {
         };
 
         self.mark_ui_stage(responsiveness::Stage::TerminalPaint);
-        terminal_render::paint(
+        if gutter_w > 0.0 {
+            let gutter_rect =
+                Rect::from_min_size(raw_origin, Vec2::new(gutter_w - 4.0, rows as f32 * cell_h));
+            let gp = ui.painter_at(gutter_rect);
+            gp.rect_filled(gutter_rect, 0.0, panel());
+            gp.vline(
+                gutter_rect.right() - 1.0,
+                gutter_rect.y_range(),
+                Stroke::new(1.0, border()),
+            );
+            let ts_font = FontId::monospace((self.font_size - 3.0).clamp(9.5, 12.0));
+            for sr in 0..rows as i32 {
+                let line = sr - display_offset;
+                if let Some(ts) = self.sessions[active].timestamp_for_line(line) {
+                    let y = raw_origin.y + sr as f32 * cell_h + scroll_pixels;
+                    if y + cell_h > gutter_rect.top() && y < gutter_rect.bottom() {
+                        gp.text(
+                            Pos2::new(raw_origin.x + 4.0, y + 1.0),
+                            Align2::LEFT_TOP,
+                            ts,
+                            ts_font.clone(),
+                            muted(),
+                        );
+                    }
+                }
+            }
+        }
+        terminal_render::paint_ex(
             ui,
             &self.sessions[active],
             terminal_render::Paint {
@@ -4948,7 +5204,78 @@ impl App {
                     None
                 },
             },
+            self.smart_cli_highlight,
         );
+
+        // Keyboard Hint Mode overlay (`Ctrl+Shift+O`) on the active pane.
+        if active == self.active {
+            if let Some(hint_state) = self.hint_mode.clone() {
+                let overlay_painter = ui.painter_at(grid);
+                let prefix = hint_state.typed.to_ascii_lowercase();
+                for target in &hint_state.targets {
+                    if !prefix.is_empty() && !target.code.starts_with(&prefix) {
+                        continue;
+                    }
+                    let tx = origin.x + target.col_start as f32 * cell_w;
+                    let ty = origin.y + target.screen_row as f32 * cell_h;
+                    let tok_w = ((target.col_end.saturating_sub(target.col_start) + 1) as f32
+                        * cell_w)
+                        .max(cell_w);
+                    let hl_rect = Rect::from_min_size(Pos2::new(tx, ty), Vec2::new(tok_w, cell_h));
+                    overlay_painter.rect_filled(hl_rect, 2.0, tint(accent(), 52));
+                    overlay_painter.rect_stroke(
+                        hl_rect,
+                        2.0,
+                        Stroke::new(1.0, accent()),
+                        egui::StrokeKind::Inside,
+                    );
+                    let badge_w = (target.code.len() as f32 * 8.5 + 10.0).max(18.0);
+                    let badge_rect = Rect::from_min_size(
+                        Pos2::new(tx, ty),
+                        Vec2::new(badge_w, cell_h.min(18.0)),
+                    );
+                    overlay_painter.rect_filled(badge_rect, 3.0, warn());
+                    overlay_painter.text(
+                        badge_rect.center(),
+                        Align2::CENTER_CENTER,
+                        target.code.to_uppercase(),
+                        FontId::monospace(11.0),
+                        bg(),
+                    );
+                }
+                let banner_text = if let Some(ref picked) = hint_state.picked {
+                    format!(
+                        "[{}] {}  ·  [Enter/C] Copy  [I] Insert  [P] Ping  [T] Trace  [S] SSH  [N] Subnet  [Esc] Close",
+                        picked.kind.badge(),
+                        picked.text
+                    )
+                } else {
+                    format!(
+                        "HINT MODE ({} token(s)) · Type badge code [{}] · Esc to cancel",
+                        hint_state.targets.len(),
+                        hint_state.typed.to_uppercase()
+                    )
+                };
+                let bar_rect = Rect::from_min_size(
+                    Pos2::new(grid.left() + 8.0, grid.top() + 6.0),
+                    Vec2::new((grid.width() - 16.0).clamp(120.0, 660.0), 24.0),
+                );
+                overlay_painter.rect_filled(bar_rect, 5.0, card());
+                overlay_painter.rect_stroke(
+                    bar_rect,
+                    5.0,
+                    Stroke::new(1.0, accent()),
+                    egui::StrokeKind::Inside,
+                );
+                overlay_painter.text(
+                    Pos2::new(bar_rect.left() + 8.0, bar_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    banner_text,
+                    FontId::monospace(11.0),
+                    text_c(),
+                );
+            }
+        }
 
         // Floating scroll-to-bottom pill when viewing scrollback history.
         if display_offset > 0 && grid.width() >= 180.0 && grid.height() >= 80.0 {
@@ -5007,6 +5334,11 @@ impl App {
         let mut menu_paste = false;
         let mut menu_select_all = false;
         let mut menu_copy_scrollback = false;
+        let mut menu_copy_last_cmd = false;
+        let mut menu_copy_with_ts = false;
+        let mut menu_snapshot_diff = false;
+        let mut menu_jump_prev_prompt = false;
+        let mut menu_hint_mode = false;
         let mut menu_clear = false;
         let mut menu_send_clear = false;
         let mut menu_toggle_log = false;
@@ -5028,12 +5360,42 @@ impl App {
                 menu_paste = true;
                 ui.close();
             }
+            if ui
+                .button("Copy last command output (Ctrl+Shift+Y)")
+                .clicked()
+            {
+                menu_copy_last_cmd = true;
+                ui.close();
+            }
+            if ui
+                .button("Snapshot for Pre/Post Diff (Ctrl+Shift+D)")
+                .clicked()
+            {
+                menu_snapshot_diff = true;
+                ui.close();
+            }
+            if ui
+                .button("Jump to previous prompt (Ctrl+Shift+Up)")
+                .clicked()
+            {
+                menu_jump_prev_prompt = true;
+                ui.close();
+            }
+            if ui.button("Keyboard hint picker (Ctrl+Shift+O)").clicked() {
+                menu_hint_mode = true;
+                ui.close();
+            }
+            ui.separator();
             if ui.button("Select all").clicked() {
                 menu_select_all = true;
                 ui.close();
             }
             if ui.button("Copy all scrollback").clicked() {
                 menu_copy_scrollback = true;
+                ui.close();
+            }
+            if ui.button("Copy scrollback with timestamps").clicked() {
+                menu_copy_with_ts = true;
                 ui.close();
             }
             if ui
@@ -5136,6 +5498,23 @@ impl App {
             let all = self.sessions[active].full_scrollback_text();
             self.copy_to_clipboard(&ctx, all);
         }
+        if menu_copy_with_ts {
+            let all = self.sessions[active].scrollback_with_timestamps();
+            self.copy_to_clipboard(&ctx, all);
+        }
+        if menu_copy_last_cmd {
+            self.copy_last_command_from_active(&ctx);
+        }
+        if menu_snapshot_diff {
+            self.capture_snapshot_from_active(true);
+            self.diff_window.open = true;
+        }
+        if menu_jump_prev_prompt {
+            self.jump_prompt_on_active(false);
+        }
+        if menu_hint_mode {
+            self.open_hint_mode();
+        }
         if menu_clear {
             self.sessions[active].clear_selection();
         }
@@ -5199,6 +5578,7 @@ impl App {
             && self.template_prompt.is_none()
             && self.risk_confirm.is_none()
             && self.paste_confirm.is_none()
+            && self.hint_mode.is_none()
         {
             let mut out: Vec<u8> = Vec::new();
             let mut deferred_paste: Option<String> = None;
@@ -6421,22 +6801,11 @@ impl App {
 
     fn sftp_upload(&mut self) {
         let local = self.sftp_upload_path.trim().to_string();
-        if local.is_empty() || self.sftp_pending.is_some() {
+        if local.is_empty() {
             return;
         }
-        if !std::path::Path::new(&local).is_file() {
-            self.sftp_msg = format!("Local file not found: {local}");
-            return;
-        }
-        let name = std::path::Path::new(&local)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("upload");
-        let remote = format!("{}/{}", self.sftp_path.trim_end_matches('/'), name);
-        self.queue_sftp(remote_files::Action::Upload { local, remote });
-        if self.sftp_pending.is_some() {
-            self.sftp_upload_path.clear();
-        }
+        self.enqueue_sftp_upload_file(&local);
+        self.sftp_upload_path.clear();
     }
 
     fn search_match_lines_for_active(&mut self) -> Vec<i32> {
@@ -6487,9 +6856,538 @@ impl App {
         self.command_palette = Some(command_palette::CommandPaletteState::open());
     }
 
+    fn capture_snapshot_from_active(&mut self, last_block_only: bool) {
+        let Some(sess) = self.sessions.get(self.active) else {
+            self.flash = "No active terminal tab to snapshot.".into();
+            return;
+        };
+        let content = if last_block_only {
+            sess.last_command_output()
+                .unwrap_or_else(|| sess.full_scrollback_text())
+        } else if sess.sel_anchor.is_some() {
+            sess.selection_text()
+        } else {
+            sess.full_scrollback_text()
+        };
+        if content.trim().is_empty() {
+            self.flash = "Active terminal has no output to snapshot yet.".into();
+            return;
+        }
+        let hms = opsterm_core::domain::now_local_hms_string();
+        let custom = self.diff_window.note_label.clone();
+        let title = sess.title.clone();
+        self.diff_window
+            .push_snapshot(&title, &hms, Some(&custom), content);
+        self.diff_window.note_label.clear();
+        self.toast = Some((format!("Captured snapshot from {title}"), Instant::now()));
+    }
+
+    fn copy_last_command_from_active(&mut self, ctx: &egui::Context) {
+        let Some(sess) = self.sessions.get(self.active) else {
+            return;
+        };
+        if let Some(block) = sess.last_command_output() {
+            let line_cnt = block.lines().count();
+            self.copy_to_clipboard(ctx, block);
+            self.toast = Some((
+                format!("Copied last command block ({line_cnt} lines)"),
+                Instant::now(),
+            ));
+        } else {
+            self.flash = "No command block detected yet.".into();
+        }
+    }
+
+    fn jump_prompt_on_active(&mut self, forward: bool) {
+        let Some(sess) = self.sessions.get_mut(self.active) else {
+            return;
+        };
+        let prompts = sess.prompt_lines();
+        if prompts.is_empty() {
+            self.flash = "No prompt markers detected in scrollback.".into();
+            return;
+        }
+        let offset = sess.term.renderable_content().display_offset as i32;
+        let center_line = (sess.rows as i32) / 3 - offset;
+        let target = if forward {
+            prompts
+                .iter()
+                .copied()
+                .find(|&l| l > center_line)
+                .unwrap_or(*prompts.last().unwrap())
+        } else {
+            prompts
+                .iter()
+                .rev()
+                .copied()
+                .find(|&l| l < center_line)
+                .unwrap_or(prompts[0])
+        };
+        sess.scroll_to_line(target);
+    }
+
+    fn open_hint_mode(&mut self) {
+        let Some(sess) = self.sessions.get(self.active) else {
+            return;
+        };
+        let visible = sess.visible_rows_for_hints();
+        let targets = cli_intel::scan_visible_hints(&visible);
+        if targets.is_empty() {
+            self.toast = Some((
+                "No IPs, interfaces, URLs, or paths visible on screen".into(),
+                Instant::now(),
+            ));
+            return;
+        }
+        self.hint_mode = Some(cli_intel::HintModeState {
+            typed: String::new(),
+            picked: None,
+            targets,
+        });
+    }
+
+    fn poll_hint_mode_input(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.hint_mode.take() else {
+            return;
+        };
+        let mut keep = true;
+        let mut chosen_action: Option<(char, cli_intel::HintTarget)> = None;
+        ctx.input_mut(|i| {
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                keep = false;
+                return;
+            }
+            if let Some(ref picked) = state.picked {
+                for (key, act) in [
+                    (egui::Key::Enter, 'c'),
+                    (egui::Key::C, 'c'),
+                    (egui::Key::I, 'i'),
+                    (egui::Key::P, 'p'),
+                    (egui::Key::T, 't'),
+                    (egui::Key::S, 's'),
+                    (egui::Key::N, 'n'),
+                ] {
+                    if i.consume_key(egui::Modifiers::NONE, key) {
+                        chosen_action = Some((act, picked.clone()));
+                        keep = false;
+                        break;
+                    }
+                }
+                i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
+                return;
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace) {
+                state.typed.pop();
+            }
+            let mut appended = String::new();
+            i.events.retain(|ev| match ev {
+                egui::Event::Text(t) => {
+                    for ch in t.chars() {
+                        if ch.is_ascii_alphabetic() {
+                            appended.push(ch.to_ascii_lowercase());
+                        }
+                    }
+                    false
+                }
+                _ => true,
+            });
+            if !appended.is_empty() {
+                state.typed.push_str(&appended);
+                let matches: Vec<&cli_intel::HintTarget> = state
+                    .targets
+                    .iter()
+                    .filter(|t| t.code.starts_with(&state.typed))
+                    .collect();
+                if matches.len() == 1 && matches[0].code == state.typed {
+                    state.picked = Some(matches[0].clone());
+                } else if matches.is_empty() {
+                    state.typed.clear();
+                }
+            }
+        });
+
+        if let Some((act, target)) = chosen_action {
+            let host_only = target
+                .text
+                .split('/')
+                .next()
+                .unwrap_or(&target.text)
+                .to_string();
+            match act {
+                'c' => self.copy_to_clipboard(ctx, target.text),
+                'i' => {
+                    if let Some(sess) = self.sessions.get(self.active) {
+                        let bytes = paste_bytes(sess.term.mode(), target.text);
+                        self.write_terminal_input(self.active, &bytes);
+                    }
+                }
+                'p' => {
+                    self.ping_host = host_only;
+                    self.toolbox_tab = net_tools::ToolTab::Ping;
+                    self.show_toolbox = true;
+                    self.run_ping();
+                }
+                't' => {
+                    self.trace_host = host_only;
+                    self.toolbox_tab = net_tools::ToolTab::Traceroute;
+                    self.show_toolbox = true;
+                    self.run_trace();
+                }
+                's' => {
+                    self.quick = host_only;
+                    self.connect_quick();
+                }
+                'n' => {
+                    if let Some((ip, pref, v6)) = extract_network_target(&target.text) {
+                        if v6 {
+                            self.sub6_ip = ip;
+                            if let Some(p) = pref {
+                                self.sub6_prefix = p;
+                            }
+                            self.toolbox_tab = net_tools::ToolTab::SubnetV6;
+                        } else {
+                            self.sub_ip = ip;
+                            if let Some(p) = pref {
+                                self.sub_prefix = p;
+                            }
+                            self.toolbox_tab = net_tools::ToolTab::SubnetV4;
+                        }
+                        self.show_toolbox = true;
+                    } else {
+                        self.copy_to_clipboard(ctx, target.text);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if keep {
+            self.hint_mode = Some(state);
+        }
+    }
+
+    fn ensure_folder_named(&mut self, folder_name: &str) -> Option<String> {
+        if let Some(existing) = self
+            .folders
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(folder_name))
+        {
+            return Some(existing.id.clone());
+        }
+        let created = self
+            .db
+            .upsert_folder(&FolderInput {
+                id: None,
+                parent_id: None,
+                name: folder_name.to_string(),
+                sort_order: None,
+            })
+            .ok()?;
+        let id = created.id.clone();
+        self.refresh_folders();
+        Some(id)
+    }
+
+    fn import_ssh_config_entries(
+        &mut self,
+        entries: Vec<opsterm_core::host_trust::SshConfigEntry>,
+    ) {
+        let folder_id = self.ensure_folder_named("SSH CONFIG");
+        let mut added = 0usize;
+        let mut updated = 0usize;
+        for entry in entries {
+            let existing_id = self
+                .devices
+                .iter()
+                .find(|d| d.name.eq_ignore_ascii_case(&entry.alias))
+                .map(|d| d.id.clone());
+            if existing_id.is_some() {
+                updated += 1;
+            } else {
+                added += 1;
+            }
+            let _ = self.db.upsert_session(&SavedSessionInput {
+                id: existing_id,
+                folder_id: folder_id.clone(),
+                name: entry.alias.clone(),
+                host: entry.hostname,
+                port: entry.port,
+                protocol: "ssh".into(),
+                username: entry.user,
+                ssh_alias: Some(entry.alias),
+                identity_file: entry.identity_file,
+                proxy_jump: entry.proxy_jump,
+                tags: vec!["ssh-config".into()],
+                description: None,
+                notes: Some("Imported from ~/.ssh/config".into()),
+                settings_override: None,
+                credential_ref: None,
+                is_favorite: false,
+                sort_order: None,
+            });
+        }
+        self.refresh_devices();
+        self.toast = Some((
+            format!("SSH config imported: {added} new, {updated} updated"),
+            Instant::now(),
+        ));
+    }
+
+    fn sync_netbox_devices(
+        &mut self,
+        items: Vec<netbox_sync::NetboxDevicePreview>,
+        default_username: Option<String>,
+        credential_ref: Option<String>,
+    ) {
+        let mut added = 0usize;
+        let mut updated = 0usize;
+        for dev in items {
+            let folder_id = self.ensure_folder_named(&dev.folder_name);
+            let existing = self
+                .devices
+                .iter()
+                .find(|d| d.name.eq_ignore_ascii_case(&dev.name) || d.host == dev.host)
+                .cloned();
+            if existing.is_some() {
+                updated += 1;
+            } else {
+                added += 1;
+            }
+            let ov = serde_json::json!({
+                "pager": dev.vendor_pager,
+                "backspace": dev.vendor_backspace,
+            });
+            let _ = self.db.upsert_session(&SavedSessionInput {
+                id: existing.as_ref().map(|e| e.id.clone()),
+                folder_id,
+                name: dev.name,
+                host: dev.host,
+                port: existing.as_ref().map(|e| e.port).unwrap_or(22),
+                protocol: "ssh".into(),
+                username: existing
+                    .as_ref()
+                    .and_then(|e| e.username.clone())
+                    .or_else(|| default_username.clone()),
+                ssh_alias: None,
+                identity_file: existing.as_ref().and_then(|e| e.identity_file.clone()),
+                proxy_jump: existing.as_ref().and_then(|e| e.proxy_jump.clone()),
+                tags: dev.tags,
+                description: None,
+                notes: Some(dev.notes),
+                settings_override: Some(ov),
+                credential_ref: existing
+                    .as_ref()
+                    .and_then(|e| e.credential_ref.clone())
+                    .or_else(|| credential_ref.clone()),
+                is_favorite: existing.as_ref().is_some_and(|e| e.is_favorite),
+                sort_order: existing.as_ref().map(|e| e.sort_order),
+            });
+        }
+        self.save_ui_settings();
+        self.refresh_folders();
+        self.refresh_devices();
+        self.netbox_sync.open = false;
+        self.toast = Some((
+            format!("NetBox synced: {added} new, {updated} updated"),
+            Instant::now(),
+        ));
+    }
+
+    fn start_batch_audit_run(&mut self, targets: Vec<SavedSession>, effective_command: String) {
+        let mut inputs = Vec::with_capacity(targets.len());
+        for saved in &targets {
+            let credential_ref = saved.credential_ref.clone().filter(|r| !r.is_empty());
+            let secret = credential_ref
+                .as_ref()
+                .and_then(|reference| self.vault.as_ref()?.get_secret(reference));
+            inputs.push(batch_audit::BatchTargetInput {
+                device_name: saved.name.clone(),
+                spec: self.spec_for(saved),
+                credential_ref,
+                secret,
+            });
+        }
+        self.batch_audit.launch(inputs, effective_command);
+    }
+
+    fn sftp_transfer_auth(
+        &mut self,
+        saved: &SavedSession,
+    ) -> Result<remote_files::QueuedTransferSpec, String> {
+        let credential_ref = saved.credential_ref.clone().filter(|r| !r.is_empty());
+        if let Some(reference) = &credential_ref {
+            if self.vault.is_none() && vault::is_locked_for(reference) {
+                return Err("Vault is locked — unlock it in Tools > Credentials first".into());
+            }
+        }
+        let secret = credential_ref
+            .as_ref()
+            .and_then(|reference| self.vault.as_ref()?.get_secret(reference));
+        Ok(remote_files::QueuedTransferSpec {
+            spec: self.spec_for(saved),
+            credential_ref,
+            secret,
+        })
+    }
+
+    fn enqueue_sftp_upload_file(&mut self, local_path: &str) {
+        let local = local_path.trim().to_string();
+        if local.is_empty() {
+            return;
+        }
+        let meta = match std::fs::metadata(&local) {
+            Ok(m) if m.is_file() => m,
+            _ => {
+                self.sftp_msg = format!("Local file not found: {local}");
+                return;
+            }
+        };
+        let devs = self.ssh_devices();
+        let Some(saved) = devs.get(self.sftp_session).cloned() else {
+            self.sftp_msg = "No SSH device selected".into();
+            return;
+        };
+        let auth = match self.sftp_transfer_auth(&saved) {
+            Ok(a) => a,
+            Err(e) => {
+                self.sftp_msg = e;
+                return;
+            }
+        };
+        let name = std::path::Path::new(&local)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("upload");
+        let remote = format!("{}/{}", self.sftp_path.trim_end_matches('/'), name);
+        self.sftp_transfers.enqueue(
+            saved.id.clone(),
+            saved.name.clone(),
+            remote_files::TransferDirection::Upload,
+            local,
+            remote.clone(),
+            meta.len(),
+            auth,
+        );
+        self.sftp_msg = format!("Queued upload -> {remote}");
+    }
+
+    fn open_sftp_remote_editor(&mut self, remote_path: &str) {
+        let devs = self.ssh_devices();
+        let Some(saved) = devs.get(self.sftp_session).cloned() else {
+            return;
+        };
+        let auth = match self.sftp_transfer_auth(&saved) {
+            Ok(a) => a,
+            Err(e) => {
+                self.sftp_msg = e;
+                return;
+            }
+        };
+        match remote_files::RemoteFileEditor::open_remote(
+            saved.name,
+            remote_path.to_string(),
+            auth.spec,
+            auth.credential_ref,
+            auth.secret,
+        ) {
+            Ok(ed) => self.sftp_editor = Some(ed),
+            Err(e) => self.sftp_msg = e,
+        }
+    }
+
     fn command_palette_entries(&self, query: &str) -> Vec<command_palette::PaletteEntry> {
         use command_palette::{match_score, PaletteAction, PaletteEntry};
         let mut all = vec![
+            PaletteEntry {
+                category: "NOC & CLI",
+                title: "Pre/Post Maintenance Snapshot Diff…".into(),
+                detail: "Compare router/server CLI output before and after changes".into(),
+                shortcut: "Ctrl+Shift+D",
+                action: PaletteAction::OpenSnapshotDiff,
+            },
+            PaletteEntry {
+                category: "NOC & CLI",
+                title: "Snapshot last command output".into(),
+                detail: "Capture latest CLI command block into Pre/Post Diff".into(),
+                shortcut: "",
+                action: PaletteAction::SnapshotLastCommand,
+            },
+            PaletteEntry {
+                category: "NOC & CLI",
+                title: "Copy last command output".into(),
+                detail: "Copy output between the previous prompt and current prompt".into(),
+                shortcut: "Ctrl+Shift+Y",
+                action: PaletteAction::CopyLastCommandOutput,
+            },
+            PaletteEntry {
+                category: "NOC & CLI",
+                title: "Jump to previous command prompt".into(),
+                detail: "Scroll up to the previous detected CLI prompt".into(),
+                shortcut: "Ctrl+Shift+Up",
+                action: PaletteAction::JumpPrevPrompt,
+            },
+            PaletteEntry {
+                category: "NOC & CLI",
+                title: "Jump to next command prompt".into(),
+                detail: "Scroll down to the next detected CLI prompt".into(),
+                shortcut: "Ctrl+Shift+Down",
+                action: PaletteAction::JumpNextPrompt,
+            },
+            PaletteEntry {
+                category: "NOC & CLI",
+                title: "Keyboard Hint Picker (IPs / Interfaces / URLs)".into(),
+                detail: "Overlay home-row badges on visible IPs, interfaces, and URLs".into(),
+                shortcut: "Ctrl+Shift+O",
+                action: PaletteAction::TriggerHintMode,
+            },
+            PaletteEntry {
+                category: "NOC & CLI",
+                title: "Parallel Multi-Router Batch Audit…".into(),
+                detail: "Run a read-only check across a folder or tag and export matrix".into(),
+                shortcut: "",
+                action: PaletteAction::OpenBatchAudit,
+            },
+            PaletteEntry {
+                category: "View",
+                title: "Toggle Timestamp Gutter (HH:MM:SS)".into(),
+                detail: "Show or hide per-line arrival timestamps on the left".into(),
+                shortcut: "Ctrl+Shift+M",
+                action: PaletteAction::ToggleTimestamps,
+            },
+            PaletteEntry {
+                category: "View",
+                title: "Toggle Smart Network CLI Coloring".into(),
+                detail: "Zero-config colors for BGP/interface states, IPs, and ASNs".into(),
+                shortcut: "",
+                action: PaletteAction::ToggleSmartCli,
+            },
+            PaletteEntry {
+                category: "View",
+                title: "Toggle Live Alert Triggers".into(),
+                detail: "Highlight tabs on critical syslog/CLI events (BGP_IO_ERROR, Down)".into(),
+                shortcut: "",
+                action: PaletteAction::ToggleLiveAlerts,
+            },
+            PaletteEntry {
+                category: "SSH & Inventory",
+                title: "SSH Known-Hosts & Host-Key Manager…".into(),
+                detail: "Probe SHA-256 server fingerprints and manage ~/.ssh/known_hosts".into(),
+                shortcut: "",
+                action: PaletteAction::OpenKnownHosts,
+            },
+            PaletteEntry {
+                category: "SSH & Inventory",
+                title: "Import from ~/.ssh/config…".into(),
+                detail: "Import SSH aliases, ProxyJump, and identity paths".into(),
+                shortcut: "",
+                action: PaletteAction::OpenSshConfigImport,
+            },
+            PaletteEntry {
+                category: "SSH & Inventory",
+                title: "NetBox Dynamic Inventory Sync…".into(),
+                detail: "Read-only sync of active routers & servers from NetBox API".into(),
+                shortcut: "",
+                action: PaletteAction::OpenNetboxSync,
+            },
             PaletteEntry {
                 category: "Session",
                 title: "New local shell".into(),
@@ -6895,6 +7793,48 @@ impl App {
                 set_density(next);
                 self.save_ui_settings();
             }
+            PaletteAction::OpenSnapshotDiff => {
+                self.diff_window.open = true;
+            }
+            PaletteAction::SnapshotLastCommand => {
+                self.capture_snapshot_from_active(true);
+                self.diff_window.open = true;
+            }
+            PaletteAction::CopyLastCommandOutput => {
+                if let Some(ctx) = self.context.clone() {
+                    self.copy_last_command_from_active(&ctx);
+                }
+            }
+            PaletteAction::JumpPrevPrompt => self.jump_prompt_on_active(false),
+            PaletteAction::JumpNextPrompt => self.jump_prompt_on_active(true),
+            PaletteAction::TriggerHintMode => self.open_hint_mode(),
+            PaletteAction::ToggleTimestamps => {
+                self.show_timestamps = !self.show_timestamps;
+                self.save_ui_settings();
+            }
+            PaletteAction::ToggleSmartCli => {
+                self.smart_cli_highlight = !self.smart_cli_highlight;
+                self.save_ui_settings();
+            }
+            PaletteAction::ToggleLiveAlerts => {
+                self.live_alerts_enabled = !self.live_alerts_enabled;
+                self.save_ui_settings();
+            }
+            PaletteAction::OpenBatchAudit => {
+                self.batch_audit.open = true;
+            }
+            PaletteAction::OpenKnownHosts => {
+                self.known_hosts_mgr.reload();
+                self.known_hosts_mgr.open = true;
+            }
+            PaletteAction::OpenSshConfigImport => {
+                self.ssh_config_import.loaded = false;
+                self.ssh_config_import.open = true;
+            }
+            PaletteAction::OpenNetboxSync => {
+                self.refresh_netbox_token_status();
+                self.netbox_sync.open = true;
+            }
             PaletteAction::FocusTab(idx) => self.focus_tab(idx),
             PaletteAction::ConnectDevice(idx) => {
                 if let Some(device) = self.devices.get(idx).cloned() {
@@ -7032,23 +7972,54 @@ impl App {
 
     fn sftp_download(&mut self, remote: &str) {
         let devs = self.ssh_devices();
-        let Some(saved) = devs.get(self.sftp_session) else {
+        let Some(saved) = devs.get(self.sftp_session).cloned() else {
             return;
         };
-        let spec = self.spec_for(saved);
-        let name = remote.rsplit('/').next().unwrap_or("file");
-        let local = format!("/tmp/{name}");
-        match security::build_scp_argv(&spec, false, &[remote.to_string(), local.clone()]) {
-            Ok(argv) => {
-                self.sftp_msg = format!("downloading to {local}");
-                std::thread::spawn(move || {
-                    let _ = std::process::Command::new(&argv[0])
-                        .args(&argv[1..])
-                        .status();
-                });
+        let auth = match self.sftp_transfer_auth(&saved) {
+            Ok(a) => a,
+            Err(e) => {
+                self.sftp_msg = e;
+                return;
             }
-            Err(e) => self.sftp_msg = e.to_string(),
-        }
+        };
+        let expected_bytes = self
+            .sftp_entries
+            .iter()
+            .find(|e| e.path == remote)
+            .map(|e| e.size)
+            .unwrap_or(0);
+        let name = remote.rsplit('/').next().unwrap_or("file");
+        let base_dir = if self.sftp_transfers.download_dir.trim().is_empty() {
+            std::env::temp_dir()
+        } else {
+            std::path::PathBuf::from(self.sftp_transfers.download_dir.trim())
+        };
+        let local = base_dir.join(name).to_string_lossy().into_owned();
+        self.sftp_transfers.enqueue(
+            saved.id,
+            saved.name,
+            remote_files::TransferDirection::Download,
+            local.clone(),
+            remote.to_string(),
+            expected_bytes,
+            auth,
+        );
+        self.sftp_msg = format!("Queued download -> {local}");
+    }
+
+    fn refresh_netbox_token_status(&mut self) {
+        let in_vault = self
+            .vault
+            .as_ref()
+            .and_then(|v| v.get_secret(netbox_sync::NETBOX_TOKEN_CREDENTIAL_NAME))
+            .is_some_and(|s| !s.is_empty());
+        let in_db = self
+            .db
+            .get_credential(netbox_sync::NETBOX_TOKEN_CREDENTIAL_NAME)
+            .ok()
+            .flatten()
+            .is_some();
+        self.netbox_sync.has_saved_token = in_vault || in_db;
     }
 
     fn tunnel_start(&mut self) {
@@ -8022,11 +8993,30 @@ impl App {
             return;
         }
         let started = Instant::now();
+        let alerts_on = self.live_alerts_enabled;
         for _ in 0..count {
             let index = self.pump_cursor % count;
             let before = self.sessions[index].output_bytes;
-            self.sessions[index].pump();
+            let was_exited = self.sessions[index].exited;
+            let hit = self.sessions[index].pump_with_alerts(&self.alert_triggers, alerts_on);
             let id = self.sessions[index].id;
+            if let Some(keyword) = hit {
+                let title = self.sessions[index].title.clone();
+                self.last_bell = Some(Instant::now());
+                self.toast = Some((format!("ALERT on {title}: {keyword}"), Instant::now()));
+            }
+            if !was_exited && self.sessions[index].exited && self.host_key_prompt.is_none() {
+                if let Origin::Ssh(ref spec) = self.sessions[index].origin {
+                    let tail = self.sessions[index].full_scrollback_text();
+                    if opsterm_core::host_trust::looks_like_host_key_failure(&tail) {
+                        self.host_key_prompt = Some(ssh_trust::HostKeyPromptState::start(
+                            spec.host.clone(),
+                            spec.port,
+                            Some(id),
+                        ));
+                    }
+                }
+            }
             if index != self.active
                 && !self.visible_session_ids.contains(&id)
                 && self.sessions[index].output_bytes > before
@@ -9054,6 +10044,26 @@ impl App {
             if ctx.input_mut(|i| i.consume_key(primary_shift, egui::Key::E)) {
                 self.show_sessions = true;
             }
+            if ctx.input_mut(|i| i.consume_key(primary_shift, egui::Key::O)) {
+                self.open_hint_mode();
+            }
+            if ctx.input_mut(|i| i.consume_key(primary_shift, egui::Key::M)) {
+                self.show_timestamps = !self.show_timestamps;
+                self.save_ui_settings();
+            }
+            if ctx.input_mut(|i| i.consume_key(primary_shift, egui::Key::Y)) {
+                self.copy_last_command_from_active(&ctx);
+            }
+            if ctx.input_mut(|i| i.consume_key(primary_shift, egui::Key::D)) {
+                self.capture_snapshot_from_active(true);
+                self.diff_window.open = true;
+            }
+            if ctx.input_mut(|i| i.consume_key(primary_shift, egui::Key::ArrowUp)) {
+                self.jump_prompt_on_active(false);
+            }
+            if ctx.input_mut(|i| i.consume_key(primary_shift, egui::Key::ArrowDown)) {
+                self.jump_prompt_on_active(true);
+            }
             if ctx.input_mut(|i| {
                 let mut shifted = egui::Modifiers::COMMAND;
                 shifted.shift = true;
@@ -9151,6 +10161,21 @@ impl App {
             }
         }
         self.poll_sftp();
+        if self.hint_mode.is_some() {
+            self.poll_hint_mode_input(&ctx);
+        }
+        if let Some(uploaded_dev_id) = self.sftp_transfers.poll(&ctx) {
+            let current_dev_id = self
+                .ssh_devices()
+                .get(self.sftp_session)
+                .map(|d| d.id.clone());
+            if self.show_sftp
+                && self.sftp_pending.is_none()
+                && current_dev_id.as_deref() == Some(uploaded_dev_id.as_str())
+            {
+                self.sftp_browse();
+            }
+        }
 
         let dm = metrics();
         // Compact standardized menu bar.
@@ -9189,6 +10214,16 @@ impl App {
                         ui.separator();
                         if ui.button("Import devices (CSV)…").clicked() {
                             self.import_open = true;
+                            ui.close();
+                        }
+                        if ui.button("Import from ~/.ssh/config…").clicked() {
+                            self.ssh_config_import.loaded = false;
+                            self.ssh_config_import.open = true;
+                            ui.close();
+                        }
+                        if ui.button("Sync from NetBox…").clicked() {
+                            self.refresh_netbox_token_status();
+                            self.netbox_sync.open = true;
                             ui.close();
                         }
                         if ui.button("Export devices (CSV)").clicked() {
@@ -9265,6 +10300,30 @@ impl App {
                             self.save_ui_settings();
                         }
                         if ui
+                            .checkbox(&mut self.smart_cli_highlight, "Smart Network CLI coloring")
+                            .changed()
+                        {
+                            self.save_ui_settings();
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.show_timestamps,
+                                format!(
+                                    "Timestamp gutter HH:MM:SS ({}+Shift+M)",
+                                    primary_key_label()
+                                ),
+                            )
+                            .changed()
+                        {
+                            self.save_ui_settings();
+                        }
+                        if ui
+                            .checkbox(&mut self.live_alerts_enabled, "Live alert triggers")
+                            .changed()
+                        {
+                            self.save_ui_settings();
+                        }
+                        if ui
                             .checkbox(&mut self.auto_reconnect, "Auto-reconnect")
                             .changed()
                         {
@@ -9281,7 +10340,7 @@ impl App {
                             self.search_focus = true;
                         }
                         ui.separator();
-                        if ui.button("Highlight rules…").clicked() {
+                        if ui.button("Highlight & alert rules…").clicked() {
                             self.show_hl = true;
                             ui.close();
                         }
@@ -9372,6 +10431,58 @@ impl App {
                             ui.close();
                         }
                         ui.separator();
+                        if ui
+                            .button(format!(
+                                "Copy last command output ({}+Shift+Y)",
+                                primary_key_label()
+                            ))
+                            .clicked()
+                        {
+                            self.copy_last_command_from_active(&ctx);
+                            ui.close();
+                        }
+                        if ui
+                            .button(format!(
+                                "Snapshot for Pre/Post Diff ({}+Shift+D)",
+                                primary_key_label()
+                            ))
+                            .clicked()
+                        {
+                            self.capture_snapshot_from_active(true);
+                            self.diff_window.open = true;
+                            ui.close();
+                        }
+                        if ui
+                            .button(format!(
+                                "Jump to previous prompt ({}+Shift+Up)",
+                                primary_key_label()
+                            ))
+                            .clicked()
+                        {
+                            self.jump_prompt_on_active(false);
+                            ui.close();
+                        }
+                        if ui
+                            .button(format!(
+                                "Jump to next prompt ({}+Shift+Down)",
+                                primary_key_label()
+                            ))
+                            .clicked()
+                        {
+                            self.jump_prompt_on_active(true);
+                            ui.close();
+                        }
+                        if ui
+                            .button(format!(
+                                "Keyboard hint picker ({}+Shift+O)",
+                                primary_key_label()
+                            ))
+                            .clicked()
+                        {
+                            self.open_hint_mode();
+                            ui.close();
+                        }
+                        ui.separator();
                         if ui.button("Manage sessions…").clicked() {
                             self.show_sessions = true;
                             ui.close();
@@ -9383,6 +10494,14 @@ impl App {
                             ui.close();
                         }
                         ui.separator();
+                        if ui.button("Pre/Post Maintenance Snapshot Diff…").clicked() {
+                            self.diff_window.open = true;
+                            ui.close();
+                        }
+                        if ui.button("Parallel Multi-Router Batch Audit…").clicked() {
+                            self.batch_audit.open = true;
+                            ui.close();
+                        }
                         if ui
                             .button("Network Toolbox (IPv4/IPv6/ISO/TCP/Ping)…")
                             .clicked()
@@ -9396,6 +10515,16 @@ impl App {
                         }
                         if ui.button("SSH tunnels…").clicked() {
                             self.show_tunnels = true;
+                            ui.close();
+                        }
+                        if ui.button("SSH Known-Hosts & Host-Key Trust…").clicked() {
+                            self.known_hosts_mgr.reload();
+                            self.known_hosts_mgr.open = true;
+                            ui.close();
+                        }
+                        if ui.button("NetBox Dynamic Inventory Sync…").clicked() {
+                            self.refresh_netbox_token_status();
+                            self.netbox_sync.open = true;
                             ui.close();
                         }
                         if ui.button("Runbooks…").clicked() {
@@ -9499,9 +10628,13 @@ impl App {
                                     let title = self.sessions[i].title.clone();
                                     let glyph = self.sessions[i].origin.glyph();
                                     let tab_accent = self.sessions[i].tab_color;
+                                    let alert_kw = self.sessions[i].alert_hit.clone();
+                                    let has_alert = alert_kw.is_some();
                                     let unread = self.sessions[i].unread_activity && !selected;
                                     let in_bcast = self.sessions[i].broadcast_selected;
-                                    let status = if self.sessions[i].opening {
+                                    let status = if has_alert {
+                                        "!"
+                                    } else if self.sessions[i].opening {
                                         "⟳"
                                     } else if self.sessions[i].exited {
                                         "○"
@@ -9517,7 +10650,9 @@ impl App {
                                     } else {
                                         format!("{status} {glyph} {}", truncate_label(&title, 24))
                                     };
-                                    let color = if selected {
+                                    let color = if has_alert {
+                                        danger()
+                                    } else if selected {
                                         text_c()
                                     } else if unread {
                                         accent()
@@ -9567,8 +10702,18 @@ impl App {
                                             )
                                         })
                                         .inner
-                                        .on_hover_text(title.clone());
-                                    if let Some(custom_color) = tab_accent.color() {
+                                        .on_hover_text(if let Some(ref kw) = alert_kw {
+                                            format!("{title} — ALERT: matched '{kw}'")
+                                        } else {
+                                            title.clone()
+                                        });
+                                    if has_alert {
+                                        ui.painter().hline(
+                                            shifted.x_range(),
+                                            shifted.top() + 1.0,
+                                            Stroke::new(2.5, danger()),
+                                        );
+                                    } else if let Some(custom_color) = tab_accent.color() {
                                         ui.painter().hline(
                                             shifted.x_range(),
                                             shifted.top() + 1.0,
@@ -9587,6 +10732,7 @@ impl App {
                                     if response.clicked() {
                                         self.active = i;
                                         self.sessions[i].unread_activity = false;
+                                        self.sessions[i].alert_hit = None;
                                         self.terminal_focus = Some(id);
                                     }
                                     if response.double_clicked() {
@@ -10053,7 +11199,7 @@ impl App {
                             && status_pill(
                                 ui,
                                 "HL",
-                                self.highlight,
+                                self.highlight || self.smart_cli_highlight,
                                 info(),
                                 "Toggle output keyword highlighting",
                             )
@@ -10061,6 +11207,58 @@ impl App {
                         {
                             self.highlight = !self.highlight;
                             self.save_ui_settings();
+                        }
+                        if !compact
+                            && status_pill(
+                                ui,
+                                "TIME",
+                                self.show_timestamps,
+                                info(),
+                                &format!(
+                                    "Toggle HH:MM:SS timestamp gutter ({}+Shift+M)",
+                                    primary_key_label()
+                                ),
+                            )
+                            .clicked()
+                        {
+                            self.show_timestamps = !self.show_timestamps;
+                            self.save_ui_settings();
+                        }
+                        if !compact
+                            && status_pill(
+                                ui,
+                                "DIFF",
+                                self.diff_window.open || !self.diff_window.snapshots.is_empty(),
+                                accent(),
+                                "Open Pre/Post Maintenance Snapshot Diff",
+                            )
+                            .clicked()
+                        {
+                            self.diff_window.open = !self.diff_window.open;
+                        }
+                        if let Some((alert_idx, alert_title, alert_kw)) = self
+                            .sessions
+                            .iter()
+                            .enumerate()
+                            .find_map(|(i, s)| {
+                                s.alert_hit
+                                    .as_ref()
+                                    .map(|kw| (i, s.title.clone(), kw.clone()))
+                            })
+                        {
+                            if status_pill(
+                                ui,
+                                &format!("! {}", truncate_label(&alert_kw, 14)),
+                                true,
+                                danger(),
+                                &format!("Click to focus alerting tab: {alert_title}"),
+                            )
+                            .clicked()
+                            {
+                                self.active = alert_idx;
+                                self.sessions[alert_idx].alert_hit = None;
+                                self.sessions[alert_idx].unread_activity = false;
+                            }
                         }
                         if !compact
                             && status_pill(
@@ -10458,6 +11656,11 @@ impl App {
                         }
                         device_list::Action::ConnectFolderGrid(folder_id) => {
                             self.connect_folder(&folder_id, true);
+                        }
+                        device_list::Action::AuditFolder(folder_id) => {
+                            self.batch_audit.scope = batch_audit::BatchScope::Folder;
+                            self.batch_audit.selected_folder_id = Some(folder_id);
+                            self.batch_audit.open = true;
                         }
                         device_list::Action::PickFolder(i) => {
                             self.folder_pick = Some(FolderPick {
@@ -11098,11 +12301,45 @@ impl App {
 
                         if ed.protocol == "ssh" {
                             ui.label("ProxyJump");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut ed.proxy_jump)
-                                    .desired_width(320.0)
-                                    .hint_text("optional bastion, e.g. jump@10.0.0.254"),
-                            );
+                            ui.vertical(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut ed.proxy_jump)
+                                        .desired_width(320.0)
+                                        .hint_text("optional bastion, e.g. jump@10.0.0.254"),
+                                );
+                                let ssh_peers: Vec<&SavedSession> = self
+                                    .devices
+                                    .iter()
+                                    .filter(|d| {
+                                        d.protocol == "ssh"
+                                            && Some(d.id.as_str()) != ed.id.as_deref()
+                                    })
+                                    .collect();
+                                if !ssh_peers.is_empty() {
+                                    ui.horizontal(|ui| {
+                                        ui.menu_button("Pick Bastion", |ui| {
+                                            for peer in &ssh_peers {
+                                                let hop = ssh_trust::format_bastion_hop(peer);
+                                                if ui
+                                                    .button(format!("{} ({hop})", peer.name))
+                                                    .clicked()
+                                                {
+                                                    ed.proxy_jump = ssh_trust::append_bastion_hop(
+                                                        &ed.proxy_jump,
+                                                        &hop,
+                                                    );
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
+                                        if !ed.proxy_jump.trim().is_empty()
+                                            && ui.compact("Clear").clicked()
+                                        {
+                                            ed.proxy_jump.clear();
+                                        }
+                                    });
+                                }
+                            });
                             ui.end_row();
 
                             ui.label("Identity file");
@@ -11579,7 +12816,7 @@ impl App {
             }
         }
 
-        // Upgraded SFTP window with size/permissions/modified, upload, rename, and copy path.
+        // Upgraded SFTP window with OS drag-and-drop, Transfer Queue, and Quick Remote Edit.
         if self.show_sftp {
             let mut open = true;
             let devs = self.ssh_devices();
@@ -11590,20 +12827,50 @@ impl App {
             if self.sftp_location != selected_location {
                 self.sftp_entries.clear();
             }
+            let hovered_drop_count = ctx.input(|i| i.raw.hovered_files.len());
+            let dropped_paths: Vec<String> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|f| f.path.as_ref().map(|p| p.to_string_lossy().into_owned()))
+                    .collect()
+            });
+            for p in dropped_paths {
+                self.enqueue_sftp_upload_file(&p);
+            }
             let entries = self.sftp_entries.clone();
             let busy = self.sftp_pending.is_some();
             let mut delete: Option<(String, bool)> = None;
             let mut download: Option<String> = None;
+            let mut edit_remote: Option<String> = None;
             let mut copy_path: Option<String> = None;
             let mut start_rename: Option<(String, String)> = None;
             let mut commit_rename: Option<(String, String)> = None;
+            let mut save_dl_dir = false;
             egui::Window::new("SFTP Browser")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
-                .default_width(720.0)
-                .default_height(460.0)
+                .default_width(780.0)
+                .default_height(520.0)
                 .show(&ctx, |ui| {
+                    if hovered_drop_count > 0 {
+                        egui::Frame::NONE
+                            .fill(tint(accent(), 30))
+                            .stroke(Stroke::new(1.0, accent()))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Drop {hovered_drop_count} file(s) here to queue upload into {}",
+                                        self.sftp_path
+                                    ))
+                                    .strong()
+                                    .color(accent()),
+                                );
+                            });
+                    }
                     ui.horizontal(|ui| {
                         ui.label("Device");
                         let sel = devs
@@ -11638,11 +12905,11 @@ impl App {
                             self.sftp_browse();
                         }
                     });
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.sftp_new)
                                 .hint_text("new folder name")
-                                .desired_width(145.0),
+                                .desired_width(130.0),
                         );
                         if ui.compact("+ Folder").clicked() {
                             self.sftp_mkdir();
@@ -11650,11 +12917,22 @@ impl App {
                         ui.separator();
                         ui.add(
                             egui::TextEdit::singleline(&mut self.sftp_upload_path)
-                                .hint_text("/local/path/to/upload")
-                                .desired_width(230.0),
+                                .hint_text("/local/file (or drag & drop files)")
+                                .desired_width(210.0),
                         );
-                        if ui.compact("Upload").clicked() {
+                        if ui.compact("Queue Upload").clicked() {
                             self.sftp_upload();
+                        }
+                        ui.separator();
+                        ui.label(egui::RichText::new("Save to:").small().color(muted()));
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.sftp_transfers.download_dir)
+                                    .desired_width(145.0),
+                            )
+                            .changed()
+                        {
+                            save_dl_dir = true;
                         }
                     });
                     if let Some(mut ren) = self.sftp_rename.take() {
@@ -11695,7 +12973,7 @@ impl App {
                     ui.add_enabled_ui(!busy && same_directory, |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt("sftp-entries-scroll")
-                            .max_height(320.0)
+                            .max_height(265.0)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 if entries.is_empty() {
@@ -11706,7 +12984,7 @@ impl App {
                                         } else {
                                             "No entries loaded"
                                         },
-                                        "Click Browse to list files on the selected SSH device.",
+                                        "Click Browse to list files, or drag & drop local files onto this window to upload.",
                                     );
                                 } else {
                                     egui::Grid::new("sftp-table")
@@ -11781,13 +13059,26 @@ impl App {
                                                 );
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 3.0;
-                                                    if !e.is_dir
-                                                        && ui
+                                                    if !e.is_dir {
+                                                        if ui
                                                             .compact("Get")
-                                                            .on_hover_text("Download to /tmp")
+                                                            .on_hover_text("Queue download")
                                                             .clicked()
-                                                    {
-                                                        download = Some(e.path.clone());
+                                                        {
+                                                            download = Some(e.path.clone());
+                                                        }
+                                                        if e.size
+                                                            <= remote_files::QUICK_EDIT_MAX_BYTES
+                                                                as u64
+                                                            && ui
+                                                                .compact("Edit")
+                                                                .on_hover_text(
+                                                                    "Quick edit remote text file (<= 512 KiB)",
+                                                                )
+                                                                .clicked()
+                                                        {
+                                                            edit_remote = Some(e.path.clone());
+                                                        }
                                                     }
                                                     if ui
                                                         .compact("Ren")
@@ -11814,10 +13105,65 @@ impl App {
                                 }
                             });
                     });
+                    if !self.sftp_transfers.jobs.is_empty() {
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            section_header(
+                                ui,
+                                &format!("Transfer Queue ({})", self.sftp_transfers.jobs.len()),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.compact("Clear Finished").clicked() {
+                                    self.sftp_transfers.clear_finished();
+                                }
+                            });
+                        });
+                        egui::ScrollArea::vertical()
+                            .id_salt("sftp-transfer-queue-scroll")
+                            .max_height(105.0)
+                            .show(ui, |ui| {
+                                for job in &self.sftp_transfers.jobs {
+                                    let (frac, summary) = job.progress_summary();
+                                    ui.horizontal(|ui| {
+                                        let col = match job.state {
+                                            remote_files::TransferState::Done { .. } => ok(),
+                                            remote_files::TransferState::Failed(_) => danger(),
+                                            remote_files::TransferState::Running { .. } => accent(),
+                                            remote_files::TransferState::Queued => muted(),
+                                        };
+                                        pill(ui, job.direction.label(), col);
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} ({})",
+                                                truncate_label(&job.file_name, 26),
+                                                job.device_name
+                                            ))
+                                            .small()
+                                            .strong()
+                                            .color(text_c()),
+                                        );
+                                        ui.add(
+                                            egui::ProgressBar::new(frac)
+                                                .desired_width(110.0)
+                                                .desired_height(6.0),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(summary)
+                                                .small()
+                                                .monospace()
+                                                .color(col),
+                                        );
+                                    });
+                                }
+                            });
+                    }
                     if !self.sftp_msg.is_empty() {
                         ui.label(egui::RichText::new(&self.sftp_msg).small().color(muted()));
                     }
                 });
+            if save_dl_dir {
+                self.save_ui_settings();
+            }
             if selection_before != (self.sftp_session, self.sftp_path.clone()) {
                 self.sftp_entries.clear();
             }
@@ -11839,8 +13185,78 @@ impl App {
             if let Some(remote) = download {
                 self.sftp_download(&remote);
             }
+            if let Some(remote) = edit_remote {
+                self.open_sftp_remote_editor(&remote);
+            }
             if !open {
                 self.show_sftp = false;
+            }
+        }
+
+        // Quick Remote File Editor window (opened from SFTP Browser).
+        if let Some(mut ed) = self.sftp_editor.take() {
+            let saved_ok = ed.poll(&ctx);
+            if saved_ok && self.show_sftp && self.sftp_pending.is_none() {
+                self.sftp_browse();
+            }
+            let mut open = true;
+            egui::Window::new(format!(
+                "Remote Edit — {} ({})",
+                ed.remote_path, ed.device_name
+            ))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(700.0)
+            .default_height(460.0)
+            .show(&ctx, |ui| {
+                let ctrl_s = ui.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)
+                        || i.consume_key(egui::Modifiers::CTRL, egui::Key::S)
+                });
+                ui.horizontal(|ui| {
+                    let busy = ed.loading.is_some() || ed.saving.is_some();
+                    if (ui
+                        .add_enabled(!busy, primary_button("Save & Upload (Ctrl+S)"))
+                        .clicked()
+                        || ctrl_s)
+                        && !busy
+                    {
+                        ed.save_remote();
+                    }
+                    if ed.dirty {
+                        pill(ui, "MODIFIED", warn());
+                    }
+                    if busy {
+                        ui.spinner();
+                    }
+                    if let Some(ref err) = ed.error {
+                        ui.colored_label(danger(), err);
+                    } else if !ed.status.is_empty() {
+                        ui.label(egui::RichText::new(&ed.status).small().color(muted()));
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("sftp-quick-edit-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if ui
+                            .add(
+                                egui::TextEdit::multiline(&mut ed.content)
+                                    .code_editor()
+                                    .font(FontId::monospace(12.5))
+                                    .desired_rows(22)
+                                    .desired_width(f32::INFINITY),
+                            )
+                            .changed()
+                        {
+                            ed.dirty = true;
+                        }
+                    });
+            });
+            if open {
+                self.sftp_editor = Some(ed);
             }
         }
 
@@ -12089,6 +13505,20 @@ impl App {
                             "Ctrl + Shift + S",
                             "Toggle live Sync Input (keystroke broadcast)",
                         ),
+                        (
+                            "Ctrl + Shift + O",
+                            "Keyboard Hint Picker (IPs, interfaces, URLs)",
+                        ),
+                        (
+                            "Ctrl + Shift + D",
+                            "Snapshot last command & open Pre/Post Diff",
+                        ),
+                        ("Ctrl + Shift + Y", "Copy last command block output"),
+                        (
+                            "Ctrl + Shift + Up/Down",
+                            "Jump to previous / next CLI prompt",
+                        ),
+                        ("Ctrl + Shift + M", "Toggle HH:MM:SS timestamp gutter"),
                         ("Ctrl + Shift + B", "Show/hide devices sidebar"),
                         ("Ctrl + Shift + E", "Manage sessions"),
                         ("Ctrl + ,", "Open settings"),
@@ -12203,21 +13633,28 @@ impl App {
             }
         }
 
-        // Highlight rules editor.
+        // Highlight & live alert trigger rules editor.
         if self.show_hl {
             let mut open = true;
             let rules_before = self.hl_rules.clone();
+            let triggers_before = self.alert_triggers.clone();
+            let smart_before = self.smart_cli_highlight;
+            let alerts_before = self.live_alerts_enabled;
             let mut remove: Option<usize> = None;
             let mut add = false;
-            egui::Window::new("Highlight rules")
+            let mut remove_trig: Option<usize> = None;
+            let mut add_trig = false;
+            egui::Window::new("Highlight & Alert Trigger Rules")
                 .open(&mut open)
-                .default_width(440.0)
+                .default_width(480.0)
+                .vscroll(true)
                 .show(&ctx, |ui| {
-                    ui.label(
-                        egui::RichText::new("keyword (case-insensitive) and colour")
-                            .small()
-                            .color(muted()),
+                    ui.checkbox(
+                        &mut self.smart_cli_highlight,
+                        "Smart Network CLI coloring (BGP/OSPF/interface states, IPs, ASNs)",
                     );
+                    ui.separator();
+                    section_header(ui, "Custom Keyword Colors");
                     for idx in 0..self.hl_rules.len() {
                         ui.horizontal(|ui| {
                             let (kw, col, en) = &mut self.hl_rules[idx];
@@ -12232,7 +13669,6 @@ impl App {
                             }
                         });
                     }
-                    ui.separator();
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.hl_new)
@@ -12251,6 +13687,34 @@ impl App {
                             add = true;
                         }
                     });
+                    ui.add_space(6.0);
+                    ui.separator();
+                    section_header(ui, "Live Background Alert Triggers");
+                    ui.checkbox(
+                        &mut self.live_alerts_enabled,
+                        "Raise red tab alert + toast when output matches:",
+                    );
+                    for idx in 0..self.alert_triggers.len() {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.alert_triggers[idx])
+                                    .desired_width(240.0),
+                            );
+                            if ui.compact("×").clicked() {
+                                remove_trig = Some(idx);
+                            }
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.alert_new_trigger)
+                                .hint_text("new alert trigger (e.g. OSPF_ADJ_DOWN)")
+                                .desired_width(240.0),
+                        );
+                        if ui.button("Add Trigger").clicked() {
+                            add_trig = true;
+                        }
+                    });
                 });
             if add && !self.hl_new.trim().is_empty() {
                 self.hl_rules
@@ -12260,11 +13724,174 @@ impl App {
             if let Some(i) = remove {
                 self.hl_rules.remove(i);
             }
+            if add_trig && !self.alert_new_trigger.trim().is_empty() {
+                self.alert_triggers
+                    .push(self.alert_new_trigger.trim().to_string());
+                self.alert_new_trigger.clear();
+            }
+            if let Some(i) = remove_trig {
+                self.alert_triggers.remove(i);
+            }
             if !open {
                 self.show_hl = false;
             }
-            if self.hl_rules != rules_before {
+            if self.hl_rules != rules_before
+                || self.alert_triggers != triggers_before
+                || self.smart_cli_highlight != smart_before
+                || self.live_alerts_enabled != alerts_before
+            {
                 self.save_ui_settings();
+            }
+        }
+
+        // Pre/Post Maintenance Snapshot Diff window.
+        let active_title = self.sessions.get(self.active).map(|s| s.title.clone());
+        if let Some(act) = self.diff_window.show(&ctx, active_title.as_deref()) {
+            match act {
+                noc_diff::DiffUiAction::CaptureActive { last_block_only } => {
+                    self.capture_snapshot_from_active(last_block_only);
+                }
+                noc_diff::DiffUiAction::CopyText(text) => {
+                    self.copy_to_clipboard(&ctx, text);
+                }
+                noc_diff::DiffUiAction::SaveNote(note) => {
+                    self.scratch.push(note);
+                    save_scratch(&self.scratch);
+                    self.show_scratch = true;
+                    self.toast = Some(("Saved diff report to Scratchpad".into(), Instant::now()));
+                }
+            }
+        }
+
+        // Parallel Multi-Router Batch Audit window.
+        let batch_act = self
+            .batch_audit
+            .show(&ctx, &self.devices, &self.folders, &self.commands);
+        if let Some(act) = batch_act {
+            match act {
+                batch_audit::BatchUiAction::StartRun {
+                    devices,
+                    effective_command,
+                } => {
+                    self.start_batch_audit_run(devices, effective_command);
+                }
+                batch_audit::BatchUiAction::CopyText(text) => {
+                    self.copy_to_clipboard(&ctx, text);
+                }
+                batch_audit::BatchUiAction::SaveNote(note) => {
+                    self.scratch.push(note);
+                    save_scratch(&self.scratch);
+                    self.show_scratch = true;
+                    self.toast = Some(("Saved audit report to Scratchpad".into(), Instant::now()));
+                }
+            }
+        }
+
+        // Interactive SSH Host-Key Fingerprint Trust Modal & Known-Hosts Manager.
+        if let Some(ssh_trust::TrustModalAction::TrustedAndRetry {
+            reconnect_session_id,
+        }) = ssh_trust::show_host_key_modal(&ctx, &mut self.host_key_prompt)
+        {
+            if self.known_hosts_mgr.open {
+                self.known_hosts_mgr.reload();
+            }
+            self.toast = Some((
+                "Host key saved to ~/.ssh/known_hosts".into(),
+                Instant::now(),
+            ));
+            if let Some(sid) = reconnect_session_id {
+                if let Some(idx) = self.sessions.iter().position(|s| s.id == sid) {
+                    self.reconnect_at(idx);
+                }
+            }
+        }
+        if let Some(kh_act) = ssh_trust::show_known_hosts_manager(&ctx, &mut self.known_hosts_mgr) {
+            match kh_act {
+                ssh_trust::KnownHostsUiAction::ProbeHost { host, port } => {
+                    self.host_key_prompt =
+                        Some(ssh_trust::HostKeyPromptState::start(host, port, None));
+                }
+                ssh_trust::KnownHostsUiAction::CopyText(text) => {
+                    self.copy_to_clipboard(&ctx, text);
+                }
+            }
+        }
+
+        // ~/.ssh/config one-click importer window.
+        if let Some(entries) = self.ssh_config_import.show(&ctx) {
+            self.import_ssh_config_entries(entries);
+        }
+
+        // NetBox Dynamic Inventory Sync window.
+        let cred_names: Vec<String> = self
+            .db
+            .list_credentials()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        if let Some(nb_act) = self.netbox_sync.show(&ctx, &cred_names) {
+            match nb_act {
+                netbox_sync::NetboxUiAction::SaveToken(token) => {
+                    let saved_ok = if let Some(ref mut v) = self.vault {
+                        v.set_secret(netbox_sync::NETBOX_TOKEN_CREDENTIAL_NAME, &token)
+                            .is_ok()
+                    } else {
+                        opsterm_core::credential::store(
+                            netbox_sync::NETBOX_TOKEN_CREDENTIAL_NAME,
+                            &token,
+                        )
+                        .is_ok()
+                    };
+                    if saved_ok {
+                        let _ = self.db.upsert_credential(
+                            netbox_sync::NETBOX_TOKEN_CREDENTIAL_NAME,
+                            None,
+                            "token",
+                            &["netbox".to_string()],
+                        );
+                        self.netbox_sync.has_saved_token = true;
+                        self.netbox_sync.msg =
+                            "Saved NetBox API token to secure keyring/vault.".into();
+                        self.netbox_sync.error = None;
+                    } else {
+                        self.netbox_sync.error = Some(
+                            "Could not store token in OS keyring (unlock Vault first).".into(),
+                        );
+                    }
+                }
+                netbox_sync::NetboxUiAction::FetchPreview { endpoint_url } => {
+                    let token = self
+                        .vault
+                        .as_ref()
+                        .and_then(|v| v.get_secret(netbox_sync::NETBOX_TOKEN_CREDENTIAL_NAME))
+                        .or_else(|| {
+                            opsterm_core::credential::resolve(
+                                netbox_sync::NETBOX_TOKEN_CREDENTIAL_NAME,
+                            )
+                            .ok()
+                        });
+                    if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
+                        let grp = self.netbox_sync.group_by;
+                        self.save_ui_settings();
+                        self.netbox_sync.pending = background::Task::spawn(move || {
+                            netbox_sync::fetch_netbox_devices(&endpoint_url, &tok, grp)
+                        })
+                        .ok();
+                    } else {
+                        self.netbox_sync.error = Some(
+                            "Paste your NetBox API token and click 'Save Token' first (or unlock Vault)."
+                                .into(),
+                        );
+                    }
+                }
+                netbox_sync::NetboxUiAction::ApplyImport {
+                    devices,
+                    default_username,
+                    credential_ref,
+                } => {
+                    self.sync_netbox_devices(devices, default_username, credential_ref);
+                }
             }
         }
 
@@ -16310,6 +17937,14 @@ mod tests {
                 include_str!("close_confirmation.rs"),
             ),
             ("command_input.rs", include_str!("command_input.rs")),
+            ("command_palette.rs", include_str!("command_palette.rs")),
+            ("net_tools.rs", include_str!("net_tools.rs")),
+            ("noc_diff.rs", include_str!("noc_diff.rs")),
+            ("cli_intel.rs", include_str!("cli_intel.rs")),
+            ("ssh_trust.rs", include_str!("ssh_trust.rs")),
+            ("netbox_sync.rs", include_str!("netbox_sync.rs")),
+            ("batch_audit.rs", include_str!("batch_audit.rs")),
+            ("remote_files.rs", include_str!("remote_files.rs")),
             ("update.rs", include_str!("update.rs")),
         ];
         let mut missing = Vec::new();
@@ -16344,6 +17979,112 @@ mod tests {
             |ui| app.show(ui),
         );
         assert!(!app.split && !app.grid);
+    }
+
+    #[test]
+    fn snapshot_diff_captures_last_command_block_and_diffs() {
+        let mut app = test_app();
+        let (mut sess, _) = test_session(std::io::empty());
+        sess.processor.advance(
+            &mut sess.term,
+            b"aryo@BR-APJII> show bgp summary\r\n10.0.0.1  65001  Established\r\naryo@BR-APJII> ",
+        );
+        app.sessions.push(sess);
+        app.capture_snapshot_from_active(true);
+        assert_eq!(app.diff_window.snapshots.len(), 1);
+        assert!(app.diff_window.snapshots[0]
+            .content
+            .contains("10.0.0.1  65001  Established"));
+
+        {
+            let s = &mut app.sessions[0];
+            s.processor.advance(
+                &mut s.term,
+                b"show bgp summary\r\n10.0.0.1  65001  Active\r\naryo@BR-APJII> ",
+            );
+        }
+        app.capture_snapshot_from_active(true);
+        assert_eq!(app.diff_window.snapshots.len(), 2);
+        let diff = noc_diff::compute_diff(
+            &app.diff_window.snapshots[0].content,
+            &app.diff_window.snapshots[1].content,
+            true,
+        );
+        assert_eq!(diff.changed, 1);
+    }
+
+    #[test]
+    fn live_alert_trigger_flags_session_and_records_timestamps() {
+        let mut app = test_app();
+        let (s1, _) = test_session(std::io::empty());
+        let (s2, _) = test_session(std::io::Cursor::new(
+            b"Dec 17 09:50:00 BR-IDC rpd: BGP_IO_ERROR peer 10.1.255.2\r\n".to_vec(),
+        ));
+        app.sessions.push(s1);
+        app.sessions.push(s2);
+        app.active = 0;
+        std::thread::sleep(Duration::from_millis(30));
+        app.pump_sessions();
+        app.pump_sessions();
+        assert_eq!(app.sessions[1].alert_hit.as_deref(), Some("BGP_IO_ERROR"));
+        assert!(app.sessions[1].timestamp_for_line(0).is_some());
+        assert!(app.sessions[1]
+            .scrollback_with_timestamps()
+            .contains("BGP_IO_ERROR"));
+    }
+
+    #[test]
+    fn ssh_config_and_netbox_sync_populate_folders_and_devices() {
+        let mut app = test_app();
+        let cfg = "Host br-apjii\n  HostName 43.252.157.251\n  User aryo\n";
+        let entries = opsterm_core::host_trust::parse_ssh_config(cfg);
+        app.import_ssh_config_entries(entries);
+        assert_eq!(app.devices.len(), 1);
+        assert_eq!(app.devices[0].host, "43.252.157.251");
+
+        let nb_items = vec![netbox_sync::NetboxDevicePreview {
+            name: "PE-CYBER".into(),
+            host: "10.21.10.254".into(),
+            folder_name: "MPLS ROUTER".into(),
+            vendor_pager: "juniper",
+            vendor_backspace: "del",
+            tags: vec!["netbox".into(), "mpls".into()],
+            notes: "Synced from NetBox".into(),
+        }];
+        app.sync_netbox_devices(nb_items, Some("aryo".into()), None);
+        assert_eq!(app.devices.len(), 2);
+        assert!(app.folders.iter().any(|f| f.name == "MPLS ROUTER"));
+    }
+
+    #[test]
+    fn hint_mode_scans_screen_tokens_without_leaking_keys_to_pty() {
+        let mut app = test_app();
+        let (mut sess, writes) = test_session(std::io::empty());
+        sess.processor
+            .advance(&mut sess.term, b"Peer 10.24.111.1 on xe-0/0/1.0\r\n");
+        app.sessions.push(sess);
+        app.open_hint_mode();
+        let state = app.hint_mode.as_ref().expect("hint mode opened");
+        assert_eq!(state.targets.len(), 2);
+        let first_code = state.targets[0].code.clone();
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::Text(first_code)],
+                ..Default::default()
+            },
+            |ui| app.show(ui),
+        );
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "hint letters must not reach PTY"
+        );
+        assert!(app
+            .hint_mode
+            .as_ref()
+            .and_then(|h| h.picked.as_ref())
+            .is_some_and(|p| p.text == "10.24.111.1"));
     }
 
     #[test]

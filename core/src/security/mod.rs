@@ -435,6 +435,41 @@ pub fn build_ssh_argv(spec: &SshSpec) -> AppResult<Vec<String>> {
     Ok(args)
 }
 
+/// Build a non-interactive SSH exec argv array (`ssh -T ... <host> <command>`)
+/// for parallel read-only NOC audits. Never invokes a local shell, never weakens
+/// host-key verification, and rejects empty or control-character commands.
+pub fn build_ssh_exec_argv(spec: &SshSpec, remote_command: &str) -> AppResult<Vec<String>> {
+    let cmd = remote_command.trim();
+    if cmd.is_empty() {
+        return Err(AppError::Validation(
+            "remote command must not be empty".into(),
+        ));
+    }
+    if cmd.len() > 4096 {
+        return Err(AppError::Validation("remote command is too long".into()));
+    }
+    if cmd.chars().any(|c| c.is_control()) {
+        return Err(AppError::Validation(
+            "remote command must be a single line without control characters".into(),
+        ));
+    }
+    let mut args = build_ssh_argv(spec)?;
+    if let Some(tty_flag) = args.get_mut(1) {
+        if tty_flag == "-tt" {
+            *tty_flag = "-T".to_string();
+        }
+    }
+    if spec.password.as_deref().unwrap_or("").is_empty() {
+        // Without a stored credential, fail fast instead of hanging on a hidden stdin password prompt.
+        let host = args.pop().expect("destination host");
+        args.push("-o".to_string());
+        args.push("BatchMode=yes".to_string());
+        args.push(host);
+    }
+    args.push(cmd.to_string());
+    Ok(args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
