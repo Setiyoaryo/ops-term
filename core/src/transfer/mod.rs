@@ -183,6 +183,7 @@ mod tests {
             certificate_file: None,
             pkcs11_provider: None,
             engine: None,
+            legacy_crypto: false,
             password: None,
         }
     }

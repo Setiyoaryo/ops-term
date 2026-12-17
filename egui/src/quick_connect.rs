@@ -121,6 +121,7 @@ pub fn parse(raw: &str) -> Result<SshSpec, String> {
         certificate_file: None,
         pkcs11_provider: None,
         engine: Some("openssh".into()),
+        legacy_crypto: false,
         password: None,
     })
 }

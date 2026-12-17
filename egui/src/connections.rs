@@ -91,6 +91,7 @@ pub struct Request {
     pub secret: Option<String>,
     pub target: Option<u64>,
     pub dims: TerminalDimensions,
+    pub approved_host_key_fp: Option<String>,
 }
 
 #[derive(Debug)]
@@ -154,6 +155,7 @@ impl Pending {
         let mut origin = request.origin.clone();
         let dims = request.dims;
         let provided_secret = request.secret.clone();
+        let approved_fp = request.approved_host_key_fp.clone();
         let credential_ref = match &origin {
             Origin::Ssh(_) | Origin::Telnet(_) => request
                 .saved
@@ -189,7 +191,11 @@ impl Pending {
                 Origin::Ssh(spec) if spec.engine.as_deref() == Some("native") => {
                     providers::russh_ssh::spawn_russh(spec, dims)
                 }
-                Origin::Ssh(spec) => providers::openssh_pty::spawn_openssh(spec, dims),
+                Origin::Ssh(spec) => providers::openssh_pty::spawn_openssh_with_approval(
+                    spec,
+                    dims,
+                    approved_fp.as_deref(),
+                ),
                 Origin::Telnet(spec) => providers::telnet::spawn_telnet(spec, dims),
                 Origin::Serial(spec) => providers::serial::spawn_serial(spec, dims),
             };

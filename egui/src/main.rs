@@ -38,6 +38,7 @@ use opsterm_core::vault::{self, Vault};
 mod appearance;
 mod background;
 mod batch_audit;
+mod button_bar;
 mod cli_intel;
 mod close_confirmation;
 mod command_input;
@@ -54,6 +55,7 @@ mod remote_files;
 mod repaint;
 mod responsiveness;
 mod session_io;
+mod session_stability;
 mod session_startup;
 mod single_instance;
 mod ssh_trust;
@@ -65,10 +67,11 @@ use connections::Origin;
 use ui_kit::{
     accent, apply_style, bar_frame, bg, border, border_strong, card, card_frame, composer_frame,
     danger, danger_button, danger_ghost_button, density, dialog_footer, empty_state, form_grid,
-    human_bytes, info, keycap, metrics, modal_frame, muted, ok, panel, panel_frame, pill,
-    primary_button, protocol_badge, risk_badge, section_header, segmented_tabs, set_density,
-    set_theme, status_dot, status_pill, surface_hover, text_c, theme, theme_for, theme_index,
-    theme_name, tint, warn, CompactButton, UiDensity, THEME_NAMES,
+    human_bytes, humanize_connection_error, info, keycap, metrics, modal_frame, muted, ok,
+    paint_rail_icon, paint_tab_status_dot, panel, panel_frame, pill, primary_button,
+    protocol_badge, risk_badge, section_header, segmented_tabs, set_density, set_theme, status_dot,
+    status_pill, surface_hover, text_c, theme, theme_for, theme_index, theme_name, tint, warn,
+    CompactButton, RailIcon, TabVisualState, UiDensity, THEME_NAMES,
 };
 
 fn ttl_label(secs: u64) -> &'static str {
@@ -271,7 +274,7 @@ struct Session {
     cols: usize,
     rows: usize,
     exited: bool,
-    log: Arc<Mutex<Option<std::fs::File>>>,
+    log: Arc<Mutex<Option<(std::fs::File, opsterm_core::logging::AuditLogFilter)>>>,
     log_path: Option<String>,
     log_id: Option<String>,
     bell: Arc<AtomicBool>,
@@ -279,6 +282,7 @@ struct Session {
     origin: Origin,
     reconnect_tried: bool,
     connected_at: Instant,
+    ended_at: Option<Instant>,
     broadcast_selected: bool,
     backspace: u8,
     sel_anchor: Option<Point>,
@@ -300,6 +304,9 @@ struct Session {
     output_bytes: u64,
     alert_hit: Option<String>,
     line_timestamps: HashMap<i64, [u8; 8]>,
+    host_key_prompt_checked: bool,
+    pending_interactive_fp: Option<String>,
+    reconnect_tracker: session_stability::ReconnectTracker,
 }
 
 impl Session {
@@ -320,7 +327,8 @@ impl Session {
     ) -> Self {
         let mut reader: Box<dyn Read + Send> = provider.take_reader().expect("reader");
         let (tx, rx) = sync_channel(OUTPUT_QUEUE_CHUNKS);
-        let log: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(None));
+        let log: Arc<Mutex<Option<(std::fs::File, opsterm_core::logging::AuditLogFilter)>>> =
+            Arc::new(Mutex::new(None));
         let log_thread = log.clone();
         let bell: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
         let bell_thread = bell.clone();
@@ -336,8 +344,11 @@ impl Session {
                             bell_thread.store(true, Ordering::SeqCst);
                         }
                         if let Ok(mut g) = log_thread.lock() {
-                            if let Some(f) = g.as_mut() {
-                                let _ = f.write_all(&buf[..n]);
+                            if let Some((f, filter)) = g.as_mut() {
+                                let cleaned = filter.process_chunk(&buf[..n]);
+                                if !cleaned.is_empty() {
+                                    let _ = f.write_all(&cleaned);
+                                }
                             }
                         }
                         if tx.send(buf[..n].to_vec()).is_err() {
@@ -381,6 +392,7 @@ impl Session {
             origin,
             reconnect_tried: false,
             connected_at: Instant::now(),
+            ended_at: None,
             broadcast_selected: true,
             backspace: 0x7f,
             sel_anchor: None,
@@ -402,7 +414,39 @@ impl Session {
             output_bytes: 0,
             alert_hit: None,
             line_timestamps: HashMap::new(),
+            host_key_prompt_checked: false,
+            pending_interactive_fp: None,
+            reconnect_tracker: session_stability::ReconnectTracker::new(),
         }
+    }
+
+    fn has_interactive_host_key_prompt(&self) -> bool {
+        if self.opening
+            || self.exited
+            || !matches!(self.origin, Origin::Ssh(_))
+            || self.cols == 0
+            || self.rows == 0
+        {
+            return false;
+        }
+        let cur_line = self.term.grid().cursor.point.line.0;
+        let start = (cur_line - 2).max(0);
+        let end = cur_line.min(self.rows as i32 - 1);
+        if start > end {
+            return false;
+        }
+        let mut window = String::new();
+        for line in start..=end {
+            let row = self.term.bounds_to_string(
+                Point::new(Line(line), Column(0)),
+                Point::new(Line(line), Column(self.cols.saturating_sub(1))),
+            );
+            window.push_str(row.trim_end());
+            window.push(' ');
+        }
+        let lower = window.to_ascii_lowercase();
+        lower.contains("are you sure you want to continue connecting")
+            || lower.contains("please type 'yes', 'no' or the fingerprint")
     }
 
     fn row_text(&self, line: i32) -> Vec<char> {
@@ -493,10 +537,14 @@ impl Session {
         self.sel_scroll_at = None;
     }
 
-    fn toggle_log(&mut self) {
+    fn toggle_log_with_options(&mut self, clean_ansi: bool, timestamps: bool) {
         if self.log_path.is_some() {
             if let Ok(mut g) = self.log.lock() {
-                if let Some(f) = g.as_mut() {
+                if let Some((f, filter)) = g.as_mut() {
+                    let tail = filter.flush_remaining();
+                    if !tail.is_empty() {
+                        let _ = f.write_all(&tail);
+                    }
                     let _ = f.flush();
                 }
                 *g = None;
@@ -507,18 +555,14 @@ impl Session {
         let dir = data_dir().join("logs");
         let _ = std::fs::create_dir_all(&dir);
         let ts = chrono_like_timestamp();
-        let safe: String = self
-            .title
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || ".-_".contains(c) {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let path = dir.join(format!("{safe}_{ts}.log"));
+        let remote_host = match &self.origin {
+            Origin::Ssh(s) => Some(s.host.as_str()),
+            Origin::Telnet(t) => Some(t.host.as_str()),
+            _ => None,
+        };
+        let filename =
+            opsterm_core::logging::build_audit_log_filename(&self.title, remote_host, &ts);
+        let path = dir.join(filename);
         let mut opts = std::fs::OpenOptions::new();
         opts.create_new(true).write(true);
         #[cfg(unix)]
@@ -527,11 +571,37 @@ impl Session {
             opts.mode(0o600);
         }
         if let Ok(file) = opts.open(&path) {
+            let filter = opsterm_core::logging::AuditLogFilter::new(clean_ansi, timestamps);
             if let Ok(mut g) = self.log.lock() {
-                *g = Some(file);
+                *g = Some((file, filter));
             }
             self.log_path = Some(path.to_string_lossy().into_owned());
         }
+    }
+
+    fn current_prompt_line_hint(&self) -> String {
+        if self.cols == 0 || self.rows == 0 {
+            return String::new();
+        }
+        let cur = self
+            .term
+            .grid()
+            .cursor
+            .point
+            .line
+            .0
+            .clamp(0, self.rows as i32 - 1);
+        for line in (0..=cur).rev().take(4) {
+            let row = self.term.bounds_to_string(
+                Point::new(Line(line), Column(0)),
+                Point::new(Line(line), Column(self.cols.saturating_sub(1))),
+            );
+            let trimmed = row.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        String::new()
     }
 
     /// Return all grid line indices (from oldest history to bottom of screen)
@@ -730,11 +800,19 @@ impl Session {
         }
         if !self.provider.is_alive() {
             self.exited = true;
+            self.ended_at.get_or_insert_with(Instant::now);
         }
         if let Some(ref kw) = matched_alert {
             self.alert_hit = Some(kw.clone());
         }
         matched_alert
+    }
+
+    fn elapsed_secs(&self) -> u64 {
+        self.ended_at
+            .unwrap_or_else(Instant::now)
+            .saturating_duration_since(self.connected_at)
+            .as_secs()
     }
 
     fn scroll_by_pixels(&mut self, pixels: f32, cell_height: f32) {
@@ -826,6 +904,7 @@ struct EditorState {
     pager: String,
     backspace: String,
     login_script: String,
+    legacy_crypto: bool,
     error: Option<String>,
 }
 
@@ -850,6 +929,7 @@ impl EditorState {
             pager: "none".into(),
             backspace: "del".into(),
             login_script: String::new(),
+            legacy_crypto: false,
             error: None,
         }
     }
@@ -890,6 +970,10 @@ impl EditorState {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
+            legacy_crypto: ov
+                .get("legacyCrypto")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         }
     }
 }
@@ -1336,6 +1420,16 @@ struct UiSettings {
     netbox_default_cred: String,
     #[serde(default)]
     sftp_download_dir: String,
+    #[serde(default = "default_true")]
+    clean_audit_logs: bool,
+    #[serde(default = "default_true")]
+    audit_log_timestamps: bool,
+    #[serde(default)]
+    anti_idle_secs: u16,
+    #[serde(default)]
+    paste_pace: session_stability::PastePace,
+    #[serde(default = "default_true")]
+    show_button_bar: bool,
 }
 
 impl Default for UiSettings {
@@ -1367,6 +1461,11 @@ impl Default for UiSettings {
             netbox_default_user: String::new(),
             netbox_default_cred: String::new(),
             sftp_download_dir: String::new(),
+            clean_audit_logs: true,
+            audit_log_timestamps: true,
+            anti_idle_secs: 0,
+            paste_pace: session_stability::PastePace::RouterSafe,
+            show_button_bar: true,
         }
     }
 }
@@ -1603,6 +1702,7 @@ struct App {
     folder_pick: Option<FolderPick>,
     connect_palette: Option<ConnectPalette>,
     tab_x: HashMap<u64, f32>,
+    last_scrolled_tab: Option<u64>,
     tab_rename: Option<TabRenameState>,
     toast: Option<(String, Instant)>,
     smart_cli_highlight: bool,
@@ -1619,6 +1719,10 @@ struct App {
     batch_audit: batch_audit::BatchAuditState,
     sftp_transfers: remote_files::TransferQueue,
     sftp_editor: Option<remote_files::RemoteFileEditor>,
+    active_paced_paste: Option<session_stability::PacedPasteJob>,
+    recoverable_snapshot: Option<session_stability::CrashRecoverySnapshot>,
+    last_snapshot_hash: u64,
+    show_button_bar: bool,
 }
 
 fn truncate_label(value: &str, max: usize) -> String {
@@ -1894,6 +1998,7 @@ impl App {
             folder_pick: None,
             connect_palette: None,
             tab_x: HashMap::new(),
+            last_scrolled_tab: None,
             tab_rename: None,
             toast: None,
             smart_cli_highlight: true,
@@ -1910,6 +2015,10 @@ impl App {
             batch_audit: batch_audit::BatchAuditState::default(),
             sftp_transfers: remote_files::TransferQueue::default(),
             sftp_editor: None,
+            active_paced_paste: None,
+            recoverable_snapshot: None,
+            last_snapshot_hash: 0,
+            show_button_bar: true,
         };
         app.commands = app.db.list_commands().unwrap_or_default();
         app.refresh_folders();
@@ -1960,6 +2069,15 @@ impl App {
                 .download_dir
                 .clone_from(&settings.sftp_download_dir);
         }
+        self.show_button_bar = settings.show_button_bar;
+        self.recoverable_snapshot = self
+            .db
+            .load_named_setting::<session_stability::CrashRecoverySnapshot>(
+                session_stability::CRASH_RECOVERY_SETTING_KEY,
+            )
+            .ok()
+            .flatten()
+            .filter(|snap| snap.is_restorable());
         self.ui_settings = settings;
         self.ui_settings
             .terminal_appearance
@@ -1998,6 +2116,7 @@ impl App {
         self.ui_settings.netbox_default_user = self.netbox_sync.default_username.clone();
         self.ui_settings.netbox_default_cred = self.netbox_sync.default_credential_ref.clone();
         self.ui_settings.sftp_download_dir = self.sftp_transfers.download_dir.clone();
+        self.ui_settings.show_button_bar = self.show_button_bar;
         let _ = self.db.save_named_setting("ui.egui", &self.ui_settings);
     }
 
@@ -2377,6 +2496,27 @@ impl App {
                                 "Confirm before pasting multi-line text into remote terminals",
                             )
                             .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut self.ui_settings.clean_audit_logs,
+                                "Clean plain-text audit logs (strip ANSI codes, backspaces & --More--)",
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut self.ui_settings.audit_log_timestamps,
+                                "Prefix session audit log lines with [YYYY-MM-DD HH:MM:SS]",
+                            )
+                            .changed();
+                        if ui
+                            .checkbox(
+                                &mut self.show_button_bar,
+                                "Show context-aware Quick Macro Button Bar",
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
                         ui.add_space(6.0);
                         section_header(ui, "Scrolling");
                         form_grid("settings-scroll-grid", ui, |ui| {
@@ -2456,6 +2596,17 @@ impl App {
                                     .range(3..=120)
                                     .suffix(" s"),
                                 )
+                                .changed();
+                            ui.end_row();
+
+                            ui.label("Telnet/Serial anti-idle");
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut self.ui_settings.anti_idle_secs)
+                                        .range(0..=600)
+                                        .suffix(" s (0=off)"),
+                                )
+                                .on_hover_text("Send periodic NUL keepalive byte to prevent OLT/switch VTY idle disconnect")
                                 .changed();
                             ui.end_row();
                         });
@@ -3847,34 +3998,50 @@ impl App {
         }
         let mut open = true;
         let mut dismiss = false;
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         egui::Window::new("Unlock vault")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .constrain_to(ctx.content_rect())
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .default_width(360.0)
             .show(ctx, |ui| {
-                ui.label("Enter the master password to unlock stored credentials.");
+                ui.label(
+                    egui::RichText::new("Enter the master password to unlock stored credentials.")
+                        .small()
+                        .color(muted()),
+                );
+                ui.add_space(4.0);
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut self.vault_password)
                         .password(true)
                         .hint_text("Master password")
-                        .desired_width(300.0),
+                        .desired_width(f32::INFINITY),
                 );
                 let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                ui.horizontal(|ui| {
-                    if ui.button("Unlock").clicked() || enter {
-                        self.try_unlock_vault();
-                    }
-                    if ui.button("Later").clicked() {
-                        dismiss = true;
-                    }
-                });
                 if let Some(error) = &self.vault_error {
-                    ui.colored_label(Color32::from_rgb(224, 108, 117), error);
+                    ui.add_space(4.0);
+                    ui.colored_label(danger(), error);
+                }
+                let mut do_unlock = enter;
+                dialog_footer(
+                    ui,
+                    |_ui| {},
+                    |ui| {
+                        if ui.add(primary_button("Unlock")).clicked() {
+                            do_unlock = true;
+                        }
+                        if ui.compact("Later").clicked() {
+                            dismiss = true;
+                        }
+                    },
+                );
+                if do_unlock {
+                    self.try_unlock_vault();
                 }
             });
-        if dismiss || !open {
+        if dismiss || !open || escape {
             self.vault_prompt = false;
             self.pending_vault_connect = None;
         }
@@ -3884,37 +4051,83 @@ impl App {
         let Some((message, shown_at)) = self.toast.clone() else {
             return;
         };
-        if shown_at.elapsed() >= Duration::from_millis(1800) {
+        let ttl = Duration::from_millis(3200);
+        if shown_at.elapsed() >= ttl {
             self.toast = None;
             return;
         }
-        let font = FontId::monospace(15.0);
-        let galley = ctx.fonts_mut(|fonts| fonts.layout_no_wrap(message, font, text_c()));
-        let size = galley.size() + Vec2::new(44.0, 22.0);
-        let screen = ctx.content_rect();
-        let rect =
-            Rect::from_center_size(Pos2::new(screen.center().x, screen.bottom() - 70.0), size);
-        let painter = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Tooltip,
-            egui::Id::new("opsterm-toast"),
-        ));
-        painter.rect_filled(rect, 0.0, Color32::from_rgb(0x14, 0x14, 0x14));
-        let bar = Color32::from_rgb(0x56, 0xB6, 0xC2);
-        painter.rect_filled(
-            Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())),
-            0.0,
-            bar,
-        );
-        painter.rect_filled(
-            Rect::from_min_size(
-                Pos2::new(rect.max.x - 3.0, rect.min.y),
-                Vec2::new(3.0, rect.height()),
-            ),
-            0.0,
-            bar,
-        );
-        painter.galley(rect.center() - galley.size() / 2.0, galley, text_c());
-        ctx.request_repaint_after(Duration::from_millis(60));
+        let lower = message.to_ascii_lowercase();
+        let bar_col = if lower.contains("alert")
+            || lower.contains("error")
+            || lower.contains("failed")
+            || lower.contains("denied")
+            || lower.contains("could not")
+            || lower.contains("invalid")
+        {
+            danger()
+        } else if lower.contains("lock")
+            || lower.contains("skip")
+            || lower.contains("needs ")
+            || lower.contains("no ")
+        {
+            warn()
+        } else if lower.contains("saved")
+            || lower.contains("copied")
+            || lower.contains("trusted")
+            || lower.contains("restored")
+        {
+            ok()
+        } else {
+            accent()
+        };
+        let mut dismiss = false;
+        let y_off = if self.composer_open { -134.0 } else { -36.0 };
+        egui::Area::new(egui::Id::new("opsterm-toast"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, y_off))
+            .show(ctx, |ui| {
+                let resp = egui::Frame::NONE
+                    .fill(card())
+                    .stroke(Stroke::new(1.0, border_strong()))
+                    .corner_radius(CornerRadius::same(7))
+                    .shadow(egui::Shadow {
+                        offset: [0, 3],
+                        blur: 10,
+                        spread: 0,
+                        color: Color32::from_black_alpha(90),
+                    })
+                    .inner_margin(Margin {
+                        left: 12,
+                        right: 8,
+                        top: 6,
+                        bottom: 6,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_max_width(460.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(
+                                egui::RichText::new(&message)
+                                    .font(FontId::proportional(12.5))
+                                    .color(text_c()),
+                            );
+                            if ui.compact("×").on_hover_text("Dismiss").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                let r = resp.response.rect;
+                let strip = Rect::from_min_size(
+                    Pos2::new(r.left() + 1.0, r.top() + 4.0),
+                    Vec2::new(3.0, (r.height() - 8.0).max(4.0)),
+                );
+                ui.painter().rect_filled(strip, 1.5, bar_col);
+            });
+        if dismiss {
+            self.toast = None;
+        } else {
+            ctx.request_repaint_after(ttl.saturating_sub(shown_at.elapsed()));
+        }
     }
 
     fn queue_connection(
@@ -3944,6 +4157,8 @@ impl App {
         {
             tab.opening = true;
             tab.exited = false;
+            tab.ended_at = None;
+            tab.host_key_prompt_checked = false;
             tab.connection_error = None;
         }
         self.flash = format!("queued connection to {}…", request.title);
@@ -3993,6 +4208,7 @@ impl App {
                 origin: Origin::Telnet(spec),
                 saved: None,
                 secret: None,
+                approved_host_key_fp: None,
                 target: None,
                 dims: TerminalDimensions { cols: 80, rows: 24 },
             },
@@ -4025,6 +4241,7 @@ impl App {
                 origin: Origin::Local,
                 saved: None,
                 secret: None,
+                approved_host_key_fp: None,
                 target: None,
                 dims: TerminalDimensions { cols: 80, rows: 24 },
             },
@@ -4039,6 +4256,7 @@ impl App {
                 origin: Origin::Ssh(spec),
                 saved: None,
                 secret: None,
+                approved_host_key_fp: None,
                 target: None,
                 dims: TerminalDimensions { cols: 80, rows: 24 },
             },
@@ -4063,11 +4281,11 @@ impl App {
                     self.flash = format!("{}: {err_str}", pending.request.title);
                     if let Origin::Ssh(ref spec) = pending.request.origin {
                         if opsterm_core::host_trust::looks_like_host_key_failure(&err_str) {
-                            self.host_key_prompt = Some(ssh_trust::HostKeyPromptState::start(
-                                spec.host.clone(),
-                                spec.port,
-                                pending.request.target,
-                            ));
+                            self.host_key_prompt =
+                                Some(ssh_trust::HostKeyPromptState::start_for_spec(
+                                    spec.clone(),
+                                    pending.request.target,
+                                ));
                         }
                     }
                     if let Some(tab) = self
@@ -4077,6 +4295,7 @@ impl App {
                     {
                         tab.opening = false;
                         tab.exited = true;
+                        tab.ended_at = Some(Instant::now());
                         tab.reconnect_tried = true;
                         tab.connection_error = Some(err_str);
                     }
@@ -4100,6 +4319,7 @@ impl App {
                 request.saved.as_ref().map(|s| s.id.clone()),
                 request.origin,
             );
+            session.pending_interactive_fp = request.approved_host_key_fp;
             session.io_status = opened.1.take();
             if let Some(ctx) = &self.context {
                 session.wake.bind(ctx);
@@ -4118,8 +4338,11 @@ impl App {
             }
             let auto_log =
                 self.ui_settings.auto_log_remote && !matches!(session.origin, Origin::Local);
-            if auto_log && session.log_path.is_none() {
-                session.toggle_log();
+            if auto_log && session.log_path.is_none() && replace.is_none() {
+                session.toggle_log_with_options(
+                    self.ui_settings.clean_audit_logs,
+                    self.ui_settings.audit_log_timestamps,
+                );
                 if let Some(path) = session.log_path.clone() {
                     let log_id = format!("log-{}-{}", session.id, chrono_like_timestamp());
                     if self
@@ -4141,6 +4364,35 @@ impl App {
                 session.broadcast_selected = self.sessions[index].broadcast_selected;
                 if self.sessions[index].tab_color != TabColor::None {
                     session.tab_color = self.sessions[index].tab_color;
+                }
+                let prev_attempt = self.sessions[index].reconnect_tracker.attempt;
+                let mut tracker = self.sessions[index].reconnect_tracker.clone();
+                tracker.next_retry_at = None;
+                tracker.suppressed_by_user = false;
+                tracker.touch_io();
+                session.reconnect_tracker = tracker;
+
+                // Preserve active session audit log across reconnects seamlessly.
+                if self.sessions[index].log_path.is_some() {
+                    session.log = self.sessions[index].log.clone();
+                    session.log_path = self.sessions[index].log_path.clone();
+                    session.log_id = self.sessions[index].log_id.clone();
+                }
+
+                // Preserve prior scrollback output + inject timestamped reconnect divider!
+                if self.sessions[index].output_bytes > 0 {
+                    let prior = self.sessions[index].full_scrollback_text();
+                    if !prior.trim().is_empty() {
+                        let crlf = prior.replace('\n', "\r\n");
+                        session
+                            .processor
+                            .advance(&mut session.term, crlf.as_bytes());
+                        let hms = opsterm_core::domain::now_local_hms_string();
+                        let divider =
+                            session_stability::format_reconnect_divider(&hms, prev_attempt);
+                        session.processor.advance(&mut session.term, &divider);
+                        session.output_bytes = self.sessions[index].output_bytes;
+                    }
                 }
                 self.sessions[index] = session;
             } else {
@@ -4229,6 +4481,12 @@ impl App {
                         .unwrap_or(&self.ui_settings.ssh_engine)
                         .to_string(),
                 ),
+                legacy_crypto: saved
+                    .settings_override
+                    .as_ref()
+                    .and_then(|o| o.get("legacyCrypto"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
                 password: None,
             }),
             "telnet" => Origin::Telnet(TelnetSpec {
@@ -4253,11 +4511,64 @@ impl App {
                 origin,
                 saved: Some(saved.clone()),
                 secret,
+                approved_host_key_fp: None,
                 target: None,
                 dims: TerminalDimensions { cols: 80, rows: 24 },
             },
             None,
         );
+    }
+
+    fn ssh_spec_for_saved(&self, saved: &SavedSession) -> SshSpec {
+        let username = saved
+            .username
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+            .or_else(|| {
+                saved
+                    .credential_ref
+                    .as_deref()
+                    .and_then(|r| self.db.get_credential(r).ok().flatten())
+                    .and_then(|c| c.username)
+                    .filter(|u| !u.trim().is_empty())
+            });
+        let password = saved
+            .credential_ref
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .and_then(|r| self.vault.as_ref()?.get_secret(r));
+        SshSpec {
+            host: saved.host.clone(),
+            port: saved.port,
+            username,
+            identity_file: saved.identity_file.clone(),
+            proxy_jump: saved.proxy_jump.clone(),
+            name: Some(saved.name.clone()),
+            term: Some("xterm-256color".into()),
+            connect_timeout: Some(self.ui_settings.ssh_connect_timeout_secs),
+            server_alive_interval: Some(self.ui_settings.ssh_keepalive_secs),
+            x11_forwarding: false,
+            forward_agent: false,
+            compression: false,
+            certificate_file: None,
+            pkcs11_provider: None,
+            engine: Some(
+                saved
+                    .settings_override
+                    .as_ref()
+                    .and_then(|o| o.get("engine"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&self.ui_settings.ssh_engine)
+                    .to_string(),
+            ),
+            legacy_crypto: saved
+                .settings_override
+                .as_ref()
+                .and_then(|o| o.get("legacyCrypto"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            password,
+        }
     }
 
     /// Queue one pager command; credentials and a live CLI prompt release it.
@@ -4333,6 +4644,7 @@ impl App {
                 origin: Origin::Serial(spec),
                 saved: None,
                 secret: None,
+                approved_host_key_fp: None,
                 target: None,
                 dims: TerminalDimensions { cols: 80, rows: 24 },
             },
@@ -4731,6 +5043,12 @@ impl App {
             let mut open_connect = false;
             let mut open_palette = false;
             let mut open_toolbox = false;
+            let mut restore_prev = false;
+            let mut dismiss_prev = false;
+            let prev_summary = self
+                .recoverable_snapshot
+                .as_ref()
+                .map(|s| s.summary_label());
             let mut connect_dev: Option<SavedSession> = None;
             let favs: Vec<SavedSession> = self
                 .devices
@@ -4773,6 +5091,32 @@ impl App {
                                     open_toolbox = true;
                                 }
                             });
+                            if let Some(ref summary) = prev_summary {
+                                ui.add_space(8.0);
+                                egui::Frame::NONE
+                                    .fill(tint(accent(), 22))
+                                    .stroke(Stroke::new(1.0, accent()))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            pill(ui, "RECOVERY", accent());
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Last session: {summary}"
+                                                ))
+                                                .small()
+                                                .color(text_c()),
+                                            );
+                                            if ui.add(primary_button("Restore Session")).clicked() {
+                                                restore_prev = true;
+                                            }
+                                            if ui.compact("Dismiss").clicked() {
+                                                dismiss_prev = true;
+                                            }
+                                        });
+                                    });
+                            }
                             if !favs.is_empty() {
                                 ui.add_space(8.0);
                                 ui.separator();
@@ -4813,6 +5157,10 @@ impl App {
                 self.open_command_palette();
             } else if open_toolbox {
                 self.show_toolbox = true;
+            } else if restore_prev {
+                self.restore_crash_recovery_snapshot();
+            } else if dismiss_prev {
+                self.dismiss_crash_recovery_snapshot();
             } else if let Some(dev) = connect_dev {
                 self.open_saved(&dev);
             }
@@ -4850,36 +5198,143 @@ impl App {
             .clone()
         {
             let idx = idx.min(self.sessions.len() - 1);
-            let ssh_target = match &self.sessions[idx].origin {
-                Origin::Ssh(spec) => Some((spec.host.clone(), spec.port, self.sessions[idx].id)),
+            let title = self.sessions[idx].title.clone();
+            let proto = self.sessions[idx].origin.protocol().to_lowercase();
+            let target_str = self.sessions[idx].origin.target();
+            let saved_idx = self.sessions[idx]
+                .saved_id
+                .as_deref()
+                .and_then(|sid| self.devices.iter().position(|d| d.id == sid));
+            let remote_host = match &self.sessions[idx].origin {
+                Origin::Ssh(s) => Some(s.host.clone()),
+                Origin::Telnet(t) => Some(t.host.clone()),
                 _ => None,
             };
+            let ssh_target = match &self.sessions[idx].origin {
+                Origin::Ssh(spec) => Some((spec.clone(), self.sessions[idx].id)),
+                _ => None,
+            };
+            let needs_legacy_crypto = ssh_target.as_ref().is_some_and(|(sp, _)| {
+                !sp.legacy_crypto
+                    && opsterm_core::security::looks_like_legacy_crypto_mismatch(&error)
+            });
+            let (headline, detail) = humanize_connection_error(&error);
             let mut retry = false;
+            let mut enable_legacy = false;
+            let mut close_failed = false;
+            let mut edit_dev: Option<usize> = None;
+            let mut ping_target: Option<String> = None;
+            let mut trace_target: Option<String> = None;
             let mut probe_hk = None;
             ui.vertical_centered(|ui| {
-                ui.add_space((ui.available_height() * 0.30).max(12.0));
-                ui.heading("Connection failed");
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new(&error).color(muted()));
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    retry = ui.button("Try again").clicked();
-                    if let Some((ref host, port, sid)) = ssh_target {
-                        if ui
-                            .add(primary_button("Inspect / Trust Host Key…"))
-                            .clicked()
+                ui.add_space((ui.available_height() * 0.22).max(16.0));
+                card_frame().show(ui, |ui| {
+                    ui.set_max_width(510.0);
+                    ui.horizontal(|ui| {
+                        pill(ui, "OFFLINE", danger());
+                        protocol_badge(ui, &proto);
+                        ui.label(egui::RichText::new(&title).strong().color(text_c()));
+                        ui.label(
+                            egui::RichText::new(&target_str)
+                                .small()
+                                .monospace()
+                                .color(muted()),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Connection failed")
+                            .size(15.5)
+                            .strong()
+                            .color(text_c()),
+                    );
+                    ui.label(egui::RichText::new(headline).color(warn()));
+                    ui.add_space(4.0);
+                    egui::Frame::NONE
+                        .fill(bg())
+                        .stroke(Stroke::new(1.0, border()))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new(detail)
+                                    .small()
+                                    .monospace()
+                                    .color(muted()),
+                            );
+                        });
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if needs_legacy_crypto
+                            && ui
+                                .add(primary_button("Enable Legacy Crypto & Retry"))
+                                .on_hover_text(
+                                    "Allow SHA-1 KEX, ssh-rsa, and CBC ciphers for this legacy router",
+                                )
+                                .clicked()
                         {
-                            probe_hk = Some((host.clone(), port, sid));
+                            enable_legacy = true;
+                        } else if ui.add(primary_button("Try again")).clicked() {
+                            retry = true;
                         }
-                    }
+                        if let Some((ref spec, sid)) = ssh_target {
+                            if ui.compact("Inspect Host Key…").clicked() {
+                                probe_hk = Some((spec.clone(), sid));
+                            }
+                        }
+                        if let Some(ref h) = remote_host {
+                            if ui
+                                .compact("Ping")
+                                .on_hover_text(format!("Ping {h}"))
+                                .clicked()
+                            {
+                                ping_target = Some(h.clone());
+                            }
+                            if ui
+                                .compact("Traceroute")
+                                .on_hover_text(format!("Traceroute {h}"))
+                                .clicked()
+                            {
+                                trace_target = Some(h.clone());
+                            }
+                        }
+                        if let Some(di) = saved_idx {
+                            if ui.compact("Edit Device…").clicked() {
+                                edit_dev = Some(di);
+                            }
+                        }
+                        if ui.add(danger_ghost_button("Close Tab")).clicked() {
+                            close_failed = true;
+                        }
+                    });
                 });
             });
-            if retry {
+            if enable_legacy {
+                self.enable_legacy_crypto_and_retry(idx);
+            } else if retry {
                 self.reconnect_at(idx);
-            }
-            if let Some((host, port, sid)) = probe_hk {
-                self.host_key_prompt =
-                    Some(ssh_trust::HostKeyPromptState::start(host, port, Some(sid)));
+            } else if close_failed {
+                self.close_tab(idx);
+            } else if let Some(di) = edit_dev {
+                if let Some(dev) = self.devices.get(di) {
+                    self.editor = Some(EditorState::from_saved(dev));
+                }
+            } else if let Some(h) = ping_target {
+                self.ping_host = h;
+                self.toolbox_tab = net_tools::ToolTab::Ping;
+                self.show_toolbox = true;
+                self.run_ping();
+            } else if let Some(h) = trace_target {
+                self.trace_host = h;
+                self.toolbox_tab = net_tools::ToolTab::Traceroute;
+                self.show_toolbox = true;
+                self.run_trace();
+            } else if let Some((spec, sid)) = probe_hk {
+                self.host_key_prompt = Some(ssh_trust::HostKeyPromptState::start_for_spec(
+                    spec,
+                    Some(sid),
+                ));
             }
             return;
         }
@@ -5277,6 +5732,211 @@ impl App {
             }
         }
 
+        // Floating interactive OpenSSH host-key verification bar (for passwordless / Quick Connect PTY prompts).
+        let mut hk_accept_inline = false;
+        let mut hk_reject_inline = false;
+        let mut hk_inspect_inline: Option<(SshSpec, u64)> = None;
+        if self.sessions[active].has_interactive_host_key_prompt()
+            && grid.width() >= 280.0
+            && grid.height() >= 80.0
+        {
+            let top_y = grid.top() + if self.hint_mode.is_some() { 36.0 } else { 8.0 };
+            let bar_max = Rect::from_min_size(
+                Pos2::new(grid.left() + 10.0, top_y),
+                Vec2::new((grid.width() - 20.0).min(560.0), 34.0),
+            );
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(bar_max)
+                    .id_salt(("hk-inline-prompt", self.sessions[active].id)),
+            );
+            egui::Frame::NONE
+                .fill(card())
+                .stroke(Stroke::new(1.0, warn()))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(&mut child, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        pill(ui, "HOST KEY", warn());
+                        ui.label(
+                            egui::RichText::new("Verify SSH host key?")
+                                .small()
+                                .strong()
+                                .color(text_c()),
+                        );
+                        if ui.add(primary_button("Trust & Continue")).clicked() {
+                            hk_accept_inline = true;
+                        }
+                        if let Origin::Ssh(ref spec) = self.sessions[active].origin {
+                            if ui.compact("Inspect…").clicked() {
+                                hk_inspect_inline = Some((spec.clone(), self.sessions[active].id));
+                            }
+                        }
+                        if ui.add(danger_ghost_button("Reject")).clicked() {
+                            hk_reject_inline = true;
+                        }
+                    });
+                });
+        }
+
+        // Floating Paced Multi-Line Paste progress bar (`Stop Paste (Esc)`).
+        let mut stop_paced_paste = false;
+        if let Some(ref job) = self.active_paced_paste {
+            if (job.sync_broadcast || job.target_session_id == self.sessions[active].id)
+                && grid.width() >= 240.0
+            {
+                let (sent, total) = job.progress();
+                let bar_rect = Rect::from_min_size(
+                    Pos2::new(
+                        (grid.center().x - 135.0).max(grid.left() + 8.0),
+                        grid.top() + 8.0,
+                    ),
+                    Vec2::new(270.0, 28.0),
+                );
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(bar_rect)
+                        .id_salt(("paced-paste-bar", self.sessions[active].id)),
+                );
+                egui::Frame::NONE
+                    .fill(card())
+                    .stroke(Stroke::new(1.0, accent()))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(8, 4))
+                    .show(&mut child, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            pill(ui, "PACED PASTE", accent());
+                            ui.label(
+                                egui::RichText::new(format!("Line {sent}/{total}"))
+                                    .small()
+                                    .monospace()
+                                    .color(text_c()),
+                            );
+                            if ui.add(danger_ghost_button("Stop (Esc)")).clicked() {
+                                stop_paced_paste = true;
+                            }
+                        });
+                    });
+            }
+        }
+        if stop_paced_paste {
+            self.active_paced_paste = None;
+            self.toast = Some(("Stopped multi-line paste".into(), Instant::now()));
+        }
+
+        // Floating bottom bar when a remote (SSH / Telnet / Serial) PTY process has exited.
+        let mut exited_reconnect = false;
+        let mut exited_enable_legacy = false;
+        let mut exited_cancel_auto = false;
+        let mut exited_close = false;
+        let mut exited_inspect_hk: Option<(SshSpec, u64)> = None;
+        let mut exited_ping: Option<String> = None;
+        if self.sessions[active].exited
+            && self.sessions[active].connection_error.is_none()
+            && !matches!(self.sessions[active].origin, Origin::Local)
+            && grid.width() >= 250.0
+            && grid.height() >= 90.0
+        {
+            let retry_in = self.sessions[active]
+                .reconnect_tracker
+                .remaining_secs(Instant::now());
+            let retry_num = self.sessions[active].reconnect_tracker.attempt + 1;
+            let pty_legacy_mismatch = match &self.sessions[active].origin {
+                Origin::Ssh(sp) if !sp.legacy_crypto => {
+                    let tail = self.sessions[active].full_scrollback_text();
+                    opsterm_core::security::looks_like_legacy_crypto_mismatch(&tail)
+                }
+                _ => false,
+            };
+            let bar_max = Rect::from_min_size(
+                Pos2::new(grid.left() + 10.0, grid.bottom() - 36.0),
+                Vec2::new((grid.width() - 130.0).clamp(230.0, 620.0), 30.0),
+            );
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(bar_max)
+                    .id_salt(("exited-remote-bar", self.sessions[active].id)),
+            );
+            egui::Frame::NONE
+                .fill(card())
+                .stroke(Stroke::new(1.0, border_strong()))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(&mut child, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        pill(ui, "OFFLINE", danger());
+                        if let Some(secs) = retry_in {
+                            ui.label(
+                                egui::RichText::new(format!("Retry #{retry_num} in {secs}s…"))
+                                    .small()
+                                    .color(warn()),
+                            );
+                        } else {
+                            ui.label(egui::RichText::new("Session ended").small().color(muted()));
+                        }
+                        if pty_legacy_mismatch {
+                            if ui
+                                .add(primary_button("Enable Legacy Crypto & Retry"))
+                                .clicked()
+                            {
+                                exited_enable_legacy = true;
+                            }
+                        } else if ui.add(primary_button("Reconnect")).clicked() {
+                            exited_reconnect = true;
+                        }
+                        if retry_in.is_some() && ui.compact("Stop Auto").clicked() {
+                            exited_cancel_auto = true;
+                        }
+                        if let Origin::Ssh(ref spec) = self.sessions[active].origin {
+                            if ui.compact("Inspect Host Key…").clicked() {
+                                exited_inspect_hk = Some((spec.clone(), self.sessions[active].id));
+                            }
+                            if ui.compact("Ping").clicked() {
+                                exited_ping = Some(spec.host.clone());
+                            }
+                        } else if let Origin::Telnet(ref t) = self.sessions[active].origin {
+                            if ui.compact("Ping").clicked() {
+                                exited_ping = Some(t.host.clone());
+                            }
+                        }
+                        if ui.add(danger_ghost_button("Close")).clicked() {
+                            exited_close = true;
+                        }
+                    });
+                });
+        }
+        if hk_accept_inline {
+            let _ = self.sessions[active].write(b"yes\r");
+            self.terminal_focus = Some(self.sessions[active].id);
+        } else if hk_reject_inline {
+            let _ = self.sessions[active].write(b"no\r");
+        } else if let Some((spec, sid)) = hk_inspect_inline.or(exited_inspect_hk) {
+            self.host_key_prompt = Some(ssh_trust::HostKeyPromptState::start_for_spec(
+                spec,
+                Some(sid),
+            ));
+        } else if exited_enable_legacy {
+            self.enable_legacy_crypto_and_retry(active);
+            return;
+        } else if exited_cancel_auto {
+            self.sessions[active].reconnect_tracker.cancel();
+        } else if exited_reconnect {
+            self.sessions[active].reconnect_tracker.suppressed_by_user = false;
+            self.reconnect_at(active);
+            return;
+        } else if let Some(h) = exited_ping {
+            self.ping_host = h;
+            self.toolbox_tab = net_tools::ToolTab::Ping;
+            self.show_toolbox = true;
+            self.run_ping();
+        } else if exited_close {
+            self.close_tab(active);
+            return;
+        }
+
         // Floating scroll-to-bottom pill when viewing scrollback history.
         if display_offset > 0 && grid.width() >= 180.0 && grid.height() >= 80.0 {
             let pill_w = 112.0;
@@ -5341,7 +6001,9 @@ impl App {
         let mut menu_hint_mode = false;
         let mut menu_clear = false;
         let mut menu_send_clear = false;
+        let mut menu_open_sftp = false;
         let mut menu_toggle_log = false;
+        let is_ssh_tab = matches!(self.sessions[active].origin, Origin::Ssh(_));
         let mut menu_save_scratch = false;
         let mut menu_save_cmd = false;
         let mut menu_ping: Option<String> = None;
@@ -5455,6 +6117,10 @@ impl App {
                 menu_toggle_log = true;
                 ui.close();
             }
+            if is_ssh_tab && ui.button("Open SFTP for this SSH session…").clicked() {
+                menu_open_sftp = true;
+                ui.close();
+            }
             if ui.button("Send Clear (Ctrl+L)").clicked() {
                 menu_send_clear = true;
                 ui.close();
@@ -5564,6 +6230,9 @@ impl App {
         }
         if menu_toggle_log {
             self.toggle_log_at(active);
+        }
+        if menu_open_sftp {
+            self.open_sftp_for_tab(active);
         }
         if menu_send_clear {
             self.write_terminal_input(active, &[0x0c]);
@@ -6509,7 +7178,10 @@ impl App {
         let prev_path = sess.log_path.clone();
         let title = sess.title.clone();
         let saved_id = sess.saved_id.clone();
-        sess.toggle_log();
+        sess.toggle_log_with_options(
+            self.ui_settings.clean_audit_logs,
+            self.ui_settings.audit_log_timestamps,
+        );
         if was_logging {
             if let Some(id) = prev_id {
                 let bytes = prev_path
@@ -6831,6 +7503,197 @@ impl App {
             lines: lines.clone(),
         });
         lines
+    }
+
+    fn select_first_search_match(&mut self) {
+        let lines = self.search_match_lines_for_active();
+        if let Some(&first_line) = lines.first() {
+            self.search_cursor = 0;
+            self.search_active_line = Some(first_line);
+            if let Some(sess) = self.sessions.get_mut(self.active) {
+                sess.scroll_to_line(first_line);
+            }
+        } else {
+            self.search_cursor = 0;
+            self.search_active_line = None;
+        }
+    }
+
+    fn toggle_find_bar(&mut self) {
+        if self.search_open {
+            self.search_open = false;
+            self.search_focus = false;
+            self.search_active_line = None;
+            self.terminal_focus = self.sessions.get(self.active).map(|s| s.id);
+        } else {
+            self.search_open = true;
+            self.search_focus = true;
+            if let Some(sess) = self.sessions.get(self.active) {
+                if sess.sel_anchor.is_some() {
+                    let sel = sess.selection_text();
+                    let trimmed = sel.trim();
+                    if !trimmed.is_empty()
+                        && !trimmed.contains('\n')
+                        && trimmed.chars().count() <= 120
+                    {
+                        self.search = trimmed.to_string();
+                    }
+                }
+            }
+            if !self.search.is_empty() {
+                self.select_first_search_match();
+            }
+        }
+    }
+
+    fn show_floating_find_bar(
+        &mut self,
+        ctx: &egui::Context,
+        anchor_rect: Rect,
+        has_pane_header: bool,
+    ) {
+        let bar_w = 348.0_f32.min((anchor_rect.width() - 12.0).max(210.0));
+        let x = (anchor_rect.right() - bar_w - 12.0).max(anchor_rect.left() + 6.0);
+        let y = anchor_rect.top() + if has_pane_header { 32.0 } else { 8.0 };
+
+        let invalid_regex = self.search_regex
+            && !self.search.is_empty()
+            && regex::RegexBuilder::new(&self.search)
+                .case_insensitive(!self.search_case)
+                .build()
+                .is_err();
+        let matches = if invalid_regex || self.search.is_empty() {
+            Vec::new()
+        } else {
+            self.search_match_lines_for_active()
+        };
+        let stroke_col = if !self.search.is_empty() && (invalid_regex || matches.is_empty()) {
+            danger()
+        } else {
+            border_strong()
+        };
+
+        let mut go_next = false;
+        let mut go_prev = false;
+        let mut close_find = false;
+        let mut refind = false;
+
+        egui::Area::new(egui::Id::new("floating-find-bar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(x, y))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(card())
+                    .stroke(Stroke::new(1.0, stroke_col))
+                    .corner_radius(CornerRadius::same(7))
+                    .shadow(egui::Shadow {
+                        offset: [0, 3],
+                        blur: 10,
+                        spread: 0,
+                        color: Color32::from_black_alpha(90),
+                    })
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let input_w = (bar_w - 178.0).clamp(88.0, 170.0);
+                            let before = self.search.clone();
+                            let response = ui.add(
+                                egui::TextEdit::singleline(&mut self.search)
+                                    .hint_text("Find…")
+                                    .desired_width(input_w),
+                            );
+                            if self.search != before {
+                                refind = true;
+                            }
+                            if self.search_focus {
+                                response.request_focus();
+                                self.search_focus = false;
+                            }
+                            if response.has_focus() {
+                                if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                                    close_find = true;
+                                } else if ui.input(|input| {
+                                    input.key_pressed(egui::Key::Enter) && input.modifiers.shift
+                                }) {
+                                    go_prev = true;
+                                } else if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                                    go_next = true;
+                                }
+                            }
+                            if !self.search.is_empty() {
+                                let (count_label, count_col) = if invalid_regex {
+                                    ("Regex!".to_string(), danger())
+                                } else if matches.is_empty() {
+                                    ("0/0".to_string(), danger())
+                                } else {
+                                    (
+                                        format!(
+                                            "{}/{}",
+                                            (self.search_cursor + 1).min(matches.len()),
+                                            matches.len()
+                                        ),
+                                        muted(),
+                                    )
+                                };
+                                ui.label(
+                                    egui::RichText::new(count_label)
+                                        .small()
+                                        .monospace()
+                                        .color(count_col),
+                                );
+                            }
+                            if status_pill(ui, "Aa", self.search_case, accent(), "Match case")
+                                .clicked()
+                            {
+                                self.search_case = !self.search_case;
+                                refind = true;
+                            }
+                            if status_pill(
+                                ui,
+                                ".*",
+                                self.search_regex,
+                                accent(),
+                                "Regular expression",
+                            )
+                            .clicked()
+                            {
+                                self.search_regex = !self.search_regex;
+                                refind = true;
+                            }
+                            if ui
+                                .compact("⏶")
+                                .on_hover_text("Previous match (Shift+Enter)")
+                                .clicked()
+                            {
+                                go_prev = true;
+                            }
+                            if ui
+                                .compact("⏷")
+                                .on_hover_text("Next match (Enter)")
+                                .clicked()
+                            {
+                                go_next = true;
+                            }
+                            if ui.compact("×").on_hover_text("Close Find (Esc)").clicked() {
+                                close_find = true;
+                            }
+                        });
+                    });
+            });
+
+        if close_find {
+            self.search_open = false;
+            self.search_focus = false;
+            self.search_active_line = None;
+            self.terminal_focus = self.sessions.get(self.active).map(|s| s.id);
+        } else if refind {
+            self.select_first_search_match();
+        } else if go_prev {
+            self.jump_search_match(false);
+        } else if go_next {
+            self.jump_search_match(true);
+        }
     }
 
     fn jump_search_match(&mut self, forward: bool) {
@@ -7572,10 +8435,32 @@ impl App {
             },
             PaletteEntry {
                 category: "Tools",
+                title: "Open SFTP for Active SSH Tab".into(),
+                detail: "Jump directly to the active SSH device in SFTP Browser".into(),
+                shortcut: "",
+                action: PaletteAction::OpenActiveTabSftp,
+            },
+            PaletteEntry {
+                category: "Tools",
                 title: "SFTP File Browser".into(),
                 detail: "Browse, upload, download, rename remote files".into(),
                 shortcut: "",
                 action: PaletteAction::OpenSftp,
+            },
+            PaletteEntry {
+                category: "Layout",
+                title: "Toggle Quick Macro Button Bar".into(),
+                detail: "Context-aware Juniper / Cisco / Huawei / MikroTik / Linux button bar"
+                    .into(),
+                shortcut: "",
+                action: PaletteAction::ToggleButtonBar,
+            },
+            PaletteEntry {
+                category: "Session",
+                title: "Restore previous session snapshot".into(),
+                detail: "Reopen tabs and Split/Grid layout from last session".into(),
+                shortcut: "",
+                action: PaletteAction::RestoreLastSession,
             },
             PaletteEntry {
                 category: "Tools",
@@ -7724,8 +8609,7 @@ impl App {
             PaletteAction::ToggleComposer => self.composer_open = !self.composer_open,
             PaletteAction::ToggleScratchpad => self.show_scratch = !self.show_scratch,
             PaletteAction::ToggleFind => {
-                self.search_open = !self.search_open;
-                self.search_focus = self.search_open;
+                self.toggle_find_bar();
             }
             PaletteAction::ToggleHighlight => {
                 self.highlight = !self.highlight;
@@ -7835,6 +8719,16 @@ impl App {
                 self.refresh_netbox_token_status();
                 self.netbox_sync.open = true;
             }
+            PaletteAction::ToggleButtonBar => {
+                self.show_button_bar = !self.show_button_bar;
+                self.save_ui_settings();
+            }
+            PaletteAction::OpenActiveTabSftp => {
+                self.open_sftp_for_tab(self.active);
+            }
+            PaletteAction::RestoreLastSession => {
+                self.restore_crash_recovery_snapshot();
+            }
             PaletteAction::FocusTab(idx) => self.focus_tab(idx),
             PaletteAction::ConnectDevice(idx) => {
                 if let Some(device) = self.devices.get(idx).cloned() {
@@ -7879,6 +8773,12 @@ impl App {
             certificate_file: None,
             pkcs11_provider: None,
             engine: Some("openssh".into()),
+            legacy_crypto: saved
+                .settings_override
+                .as_ref()
+                .and_then(|o| o.get("legacyCrypto"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             password: None,
         }
     }
@@ -7946,7 +8846,20 @@ impl App {
                 self.sftp_entries = entries;
                 self.sftp_location = Some((pending.device_id, pending.path));
             }
-            Err(e) => self.sftp_msg = e,
+            Err(e) => {
+                if opsterm_core::host_trust::looks_like_host_key_failure(&e)
+                    && self.host_key_prompt.is_none()
+                {
+                    if let Some(saved) = self.devices.iter().find(|d| {
+                        d.id == pending.device_id && d.protocol.eq_ignore_ascii_case("ssh")
+                    }) {
+                        let spec = self.ssh_spec_for_saved(saved);
+                        self.host_key_prompt =
+                            Some(ssh_trust::HostKeyPromptState::start_for_spec(spec, None));
+                    }
+                }
+                self.sftp_msg = e;
+            }
         }
     }
 
@@ -8046,6 +8959,14 @@ impl App {
             ssh_user: saved.username.clone(),
             identity_file: saved.identity_file.clone(),
             label: Some(saved.name.clone()),
+            proxy_jump: saved.proxy_jump.clone(),
+            legacy_crypto: saved
+                .settings_override
+                .as_ref()
+                .and_then(|o| o.get("legacyCrypto"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            auto_reconnect: true,
         };
         let _ = self.tunnels.start(spec);
     }
@@ -8203,7 +9124,10 @@ impl App {
         let prev_path = sess.log_path.clone();
         let title = sess.title.clone();
         let saved_id = sess.saved_id.clone();
-        sess.toggle_log();
+        sess.toggle_log_with_options(
+            self.ui_settings.clean_audit_logs,
+            self.ui_settings.audit_log_timestamps,
+        );
         if was_logging {
             if let Some(id) = prev_id {
                 let bytes = prev_path
@@ -8239,6 +9163,7 @@ impl App {
                         .scroll_display(alacritty_terminal::grid::Scroll::Bottom);
                     sess.scroll_pixels = 0.0;
                     if sess.write(bytes).is_ok() {
+                        sess.reconnect_tracker.touch_io();
                         sent += 1;
                     }
                     sess.clear_selection();
@@ -8253,6 +9178,8 @@ impl App {
             sess.scroll_pixels = 0.0;
             if let Err(error) = sess.write(bytes) {
                 self.flash = error.to_string();
+            } else {
+                sess.reconnect_tracker.touch_io();
             }
             sess.clear_selection();
         }
@@ -8310,6 +9237,40 @@ impl App {
                             );
                         });
                 });
+                ui.add_space(4.0);
+                let is_serial = self
+                    .sessions
+                    .get(state.target_session_idx)
+                    .is_some_and(|s| matches!(s.origin, Origin::Serial(_)));
+                let mut chosen_pace = if is_serial
+                    && self.ui_settings.paste_pace == session_stability::PastePace::RouterSafe
+                {
+                    session_stability::PastePace::SerialSafe
+                } else {
+                    self.ui_settings.paste_pace
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Send pace:").small().color(muted()));
+                    for pace in [
+                        session_stability::PastePace::Instant,
+                        session_stability::PastePace::RouterSafe,
+                        session_stability::PastePace::SerialSafe,
+                    ] {
+                        if status_pill(
+                            ui,
+                            pace.label(),
+                            chosen_pace == pace,
+                            accent(),
+                            "Line-by-line pacing prevents UART/VTY buffer overflow on routers & OLT consoles",
+                        )
+                        .clicked()
+                        {
+                            chosen_pace = pace;
+                            self.ui_settings.paste_pace = pace;
+                            self.save_ui_settings();
+                        }
+                    }
+                });
                 dialog_footer(
                     ui,
                     |ui| {
@@ -8326,6 +9287,9 @@ impl App {
                         }
                     },
                 );
+                if send_now {
+                    self.ui_settings.paste_pace = chosen_pace;
+                }
             });
         if escape || modal.should_close() {
             cancel = true;
@@ -8334,9 +9298,20 @@ impl App {
             self.command = state.text;
             self.composer_open = true;
         } else if send_now {
-            if let Some(sess) = self.sessions.get(state.target_session_idx) {
-                let bytes = paste_bytes(sess.term.mode(), state.text);
-                self.write_terminal_input(state.target_session_idx, &bytes);
+            let pace = self.ui_settings.paste_pace;
+            if pace == session_stability::PastePace::Instant {
+                if let Some(sess) = self.sessions.get(state.target_session_idx) {
+                    let bytes = paste_bytes(sess.term.mode(), state.text);
+                    self.write_terminal_input(state.target_session_idx, &bytes);
+                }
+            } else if let Some(sess) = self.sessions.get(state.target_session_idx) {
+                self.active_paced_paste = session_stability::PacedPasteJob::new(
+                    sess.id,
+                    self.sync_input,
+                    &state.text,
+                    pace,
+                    Instant::now(),
+                );
             }
         } else if !cancel {
             self.paste_confirm = Some(state);
@@ -8383,6 +9358,7 @@ impl App {
                 origin,
                 saved: None,
                 secret: None,
+                approved_host_key_fp: None,
                 target: None,
                 dims: TerminalDimensions { cols: 80, rows: 24 },
             },
@@ -8938,6 +9914,10 @@ impl App {
     }
 
     fn reconnect_at(&mut self, idx: usize) {
+        self.reconnect_at_with_approval(idx, None);
+    }
+
+    fn reconnect_at_with_approval(&mut self, idx: usize, approved_fp: Option<String>) {
         let Some(sess) = self.sessions.get(idx) else {
             return;
         };
@@ -8973,6 +9953,7 @@ impl App {
             origin,
             saved,
             secret,
+            approved_host_key_fp: approved_fp,
             target: Some(target),
             dims,
         };
@@ -8985,7 +9966,11 @@ impl App {
         // the output budget. Rotate the starting pane to avoid starvation.
         for session in &mut self.sessions {
             if !session.opening {
-                session.exited = !session.provider.is_alive();
+                let dead = !session.provider.is_alive();
+                if dead && !session.exited {
+                    session.ended_at.get_or_insert_with(Instant::now);
+                }
+                session.exited = dead;
             }
         }
         let count = self.sessions.len();
@@ -8997,24 +9982,61 @@ impl App {
         for _ in 0..count {
             let index = self.pump_cursor % count;
             let before = self.sessions[index].output_bytes;
-            let was_exited = self.sessions[index].exited;
             let hit = self.sessions[index].pump_with_alerts(&self.alert_triggers, alerts_on);
             let id = self.sessions[index].id;
+            if self.sessions[index].output_bytes > before {
+                self.sessions[index].reconnect_tracker.touch_io();
+            }
+            if !self.sessions[index].exited && !self.sessions[index].opening {
+                let alive_for = self.sessions[index].connected_at.elapsed();
+                let out_bytes = self.sessions[index].output_bytes;
+                self.sessions[index]
+                    .reconnect_tracker
+                    .record_live_health(alive_for, out_bytes);
+                if matches!(
+                    self.sessions[index].origin,
+                    Origin::Telnet(_) | Origin::Serial(_)
+                ) && self.sessions[index]
+                    .reconnect_tracker
+                    .take_anti_idle_due(Instant::now(), self.ui_settings.anti_idle_secs)
+                {
+                    let _ = self.sessions[index].write(b"\x00");
+                }
+            }
             if let Some(keyword) = hit {
                 let title = self.sessions[index].title.clone();
                 self.last_bell = Some(Instant::now());
                 self.toast = Some((format!("ALERT on {title}: {keyword}"), Instant::now()));
             }
-            if !was_exited && self.sessions[index].exited && self.host_key_prompt.is_none() {
-                if let Origin::Ssh(ref spec) = self.sessions[index].origin {
+            if !self.sessions[index].exited
+                && self.sessions[index].pending_interactive_fp.is_some()
+                && self.sessions[index].has_interactive_host_key_prompt()
+            {
+                if let Some(fp) = self.sessions[index].pending_interactive_fp.take() {
+                    let reply = format!("{fp}\r");
+                    let _ = self.sessions[index].write(reply.as_bytes());
+                }
+            }
+            if self.sessions[index].exited && !self.sessions[index].host_key_prompt_checked {
+                if let Origin::Ssh(spec) = self.sessions[index].origin.clone() {
                     let tail = self.sessions[index].full_scrollback_text();
                     if opsterm_core::host_trust::looks_like_host_key_failure(&tail) {
-                        self.host_key_prompt = Some(ssh_trust::HostKeyPromptState::start(
-                            spec.host.clone(),
-                            spec.port,
-                            Some(id),
-                        ));
+                        self.sessions[index].host_key_prompt_checked = true;
+                        if self.host_key_prompt.is_none() {
+                            self.host_key_prompt =
+                                Some(ssh_trust::HostKeyPromptState::start_for_spec(
+                                    spec.clone(),
+                                    Some(id),
+                                ));
+                        }
+                    } else if self.sessions[index]
+                        .ended_at
+                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(250))
+                    {
+                        self.sessions[index].host_key_prompt_checked = true;
                     }
+                } else {
+                    self.sessions[index].host_key_prompt_checked = true;
                 }
             }
             if index != self.active
@@ -9237,6 +10259,327 @@ impl App {
         self.tick_startup_pagers();
     }
 
+    fn enable_legacy_crypto_and_retry(&mut self, idx: usize) {
+        let Some(sess) = self.sessions.get_mut(idx) else {
+            return;
+        };
+        if let Origin::Ssh(ref mut spec) = sess.origin {
+            spec.legacy_crypto = true;
+        }
+        let saved_id = sess.saved_id.clone();
+        if let Some(sid) = saved_id {
+            if let Ok(device) = self.db.get_session(&sid) {
+                let mut ed = EditorState::from_saved(&device);
+                ed.legacy_crypto = true;
+                let _ = self.save_editor(&ed);
+            }
+        }
+        self.toast = Some((
+            "Enabled Legacy Router SSH Crypto — reconnecting…".into(),
+            Instant::now(),
+        ));
+        self.reconnect_at(idx);
+    }
+
+    fn open_sftp_for_tab(&mut self, tab_idx: usize) {
+        let Some(sess) = self.sessions.get(tab_idx) else {
+            self.show_sftp = true;
+            return;
+        };
+        let Origin::Ssh(spec) = sess.origin.clone() else {
+            self.toast = Some(("Active tab is not an SSH session".into(), Instant::now()));
+            self.show_sftp = true;
+            return;
+        };
+        let saved_id = sess.saved_id.clone();
+        let ssh_devs = self.ssh_devices();
+        let matched_pos = saved_id
+            .as_deref()
+            .and_then(|sid| ssh_devs.iter().position(|d| d.id == sid))
+            .or_else(|| {
+                ssh_devs
+                    .iter()
+                    .position(|d| d.host.eq_ignore_ascii_case(&spec.host) && d.port == spec.port)
+            });
+        if let Some(pos) = matched_pos {
+            self.sftp_session = pos;
+            self.show_sftp = true;
+            self.sftp_browse();
+        } else {
+            let title = sess.title.clone();
+            let input = SavedSessionInput {
+                id: None,
+                folder_id: None,
+                name: title,
+                host: spec.host.clone(),
+                port: spec.port,
+                protocol: "ssh".into(),
+                username: spec.username.clone(),
+                ssh_alias: None,
+                identity_file: spec.identity_file.clone(),
+                proxy_jump: spec.proxy_jump.clone(),
+                tags: vec!["quick-sftp".into()],
+                description: None,
+                notes: None,
+                settings_override: if spec.legacy_crypto {
+                    Some(serde_json::json!({ "legacyCrypto": true }))
+                } else {
+                    None
+                },
+                credential_ref: None,
+                is_favorite: false,
+                sort_order: None,
+            };
+            if let Ok(saved) = self.db.upsert_session(&input) {
+                self.refresh_devices();
+                if let Some(pos) = self.ssh_devices().iter().position(|d| d.id == saved.id) {
+                    self.sftp_session = pos;
+                    self.show_sftp = true;
+                    self.sftp_browse();
+                    return;
+                }
+            }
+            self.show_sftp = true;
+        }
+    }
+
+    fn tick_auto_reconnect(&mut self, ctx: &egui::Context) {
+        if !self.auto_reconnect {
+            return;
+        }
+        let now = Instant::now();
+        let mut due_indices = Vec::new();
+        let mut earliest_wait: Option<Duration> = None;
+        for i in 0..self.sessions.len() {
+            if !self.sessions[i].exited || self.sessions[i].opening {
+                continue;
+            }
+            let is_local = matches!(self.sessions[i].origin, Origin::Local);
+            let diag = self.sessions[i]
+                .connection_error
+                .clone()
+                .unwrap_or_else(|| self.sessions[i].full_scrollback_text());
+            if self.sessions[i]
+                .reconnect_tracker
+                .schedule_if_eligible(now, is_local, &diag)
+            {
+                if self.sessions[i].reconnect_tracker.pop_due(now) {
+                    due_indices.push(i);
+                } else if let Some(due) = self.sessions[i].reconnect_tracker.next_retry_at {
+                    let wait = due.saturating_duration_since(now);
+                    earliest_wait = Some(earliest_wait.map_or(wait, |cur| cur.min(wait)));
+                }
+            }
+        }
+        for i in due_indices {
+            self.reconnect_at(i);
+        }
+        if let Some(wait) = earliest_wait {
+            ctx.request_repaint_after(wait.min(Duration::from_secs(1)));
+        }
+    }
+
+    fn tick_paced_paste(&mut self, ctx: &egui::Context) {
+        let Some(mut job) = self.active_paced_paste.take() else {
+            return;
+        };
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.toast = Some(("Stopped multi-line paste".into(), Instant::now()));
+            return;
+        }
+        let now = Instant::now();
+        if let Some(bytes) = job.poll_next_line(now) {
+            if !bytes.is_empty() {
+                if let Some(idx) = self
+                    .sessions
+                    .iter()
+                    .position(|s| s.id == job.target_session_id)
+                {
+                    let prev_sync = self.sync_input;
+                    self.sync_input = job.sync_broadcast;
+                    self.write_terminal_input(idx, &bytes);
+                    self.sync_input = prev_sync;
+                } else {
+                    return;
+                }
+            }
+        }
+        if !job.is_done() {
+            let delay = job.delay().max(Duration::from_millis(8));
+            ctx.request_repaint_after(delay);
+            self.active_paced_paste = Some(job);
+        }
+    }
+
+    fn sync_crash_recovery_snapshot(&mut self) {
+        use std::hash::{Hash, Hasher};
+        if self.sessions.is_empty() {
+            return;
+        }
+        let mut tabs = Vec::new();
+        for s in &self.sessions {
+            if let Some(ref did) = s.saved_id {
+                tabs.push(session_stability::SavedTabEntry::SavedDevice {
+                    device_id: did.clone(),
+                    title: s.title.clone(),
+                });
+            } else {
+                match &s.origin {
+                    Origin::Ssh(sp) => tabs.push(session_stability::SavedTabEntry::AdHocSsh {
+                        title: s.title.clone(),
+                        host: sp.host.clone(),
+                        port: sp.port,
+                        username: sp.username.clone(),
+                        legacy_crypto: sp.legacy_crypto,
+                    }),
+                    Origin::Telnet(tp) => {
+                        tabs.push(session_stability::SavedTabEntry::AdHocTelnet {
+                            title: s.title.clone(),
+                            host: tp.host.clone(),
+                            port: tp.port,
+                            username: tp.username.clone(),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if tabs.is_empty() {
+            return;
+        }
+        let layout = if self.grid {
+            "grid"
+        } else if self.split {
+            match self.split_dir {
+                SplitDirection::Horizontal => "split_h",
+                SplitDirection::Vertical => "split_v",
+            }
+        } else {
+            "single"
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for t in &tabs {
+            format!("{t:?}").hash(&mut hasher);
+        }
+        layout.hash(&mut hasher);
+        self.active.hash(&mut hasher);
+        ((self.split_ratio * 100.0) as i32).hash(&mut hasher);
+        let fp = hasher.finish();
+        if fp == self.last_snapshot_hash {
+            return;
+        }
+        self.last_snapshot_hash = fp;
+        let snap = session_stability::CrashRecoverySnapshot {
+            tabs,
+            active_index: self.active,
+            layout: layout.to_string(),
+            split_ratio: self.split_ratio,
+            saved_at_hms: opsterm_core::domain::now_local_hms_string(),
+        };
+        let _ = self
+            .db
+            .save_named_setting(session_stability::CRASH_RECOVERY_SETTING_KEY, &snap);
+    }
+
+    fn dismiss_crash_recovery_snapshot(&mut self) {
+        self.recoverable_snapshot = None;
+        let empty = session_stability::CrashRecoverySnapshot::default();
+        let _ = self
+            .db
+            .save_named_setting(session_stability::CRASH_RECOVERY_SETTING_KEY, &empty);
+    }
+
+    fn restore_crash_recovery_snapshot(&mut self) {
+        let Some(snap) = self.recoverable_snapshot.take() else {
+            self.toast = Some(("No previous session snapshot found".into(), Instant::now()));
+            return;
+        };
+        let mut opened = 0usize;
+        for entry in snap.tabs {
+            match entry {
+                session_stability::SavedTabEntry::SavedDevice { device_id, .. } => {
+                    if let Some(dev) = self.devices.iter().find(|d| d.id == device_id).cloned() {
+                        self.open_saved_new(&dev);
+                        opened += 1;
+                    }
+                }
+                session_stability::SavedTabEntry::AdHocSsh {
+                    title,
+                    host,
+                    port,
+                    username,
+                    legacy_crypto,
+                } => {
+                    let spec = SshSpec {
+                        host,
+                        port,
+                        username,
+                        identity_file: None,
+                        proxy_jump: None,
+                        name: Some(title.clone()),
+                        term: Some("xterm-256color".into()),
+                        connect_timeout: Some(self.ui_settings.ssh_connect_timeout_secs),
+                        server_alive_interval: Some(self.ui_settings.ssh_keepalive_secs),
+                        x11_forwarding: false,
+                        forward_agent: false,
+                        compression: false,
+                        certificate_file: None,
+                        pkcs11_provider: None,
+                        engine: Some(self.ui_settings.ssh_engine.clone()),
+                        legacy_crypto,
+                        password: None,
+                    };
+                    self.spawn_ssh(spec, title);
+                    opened += 1;
+                }
+                session_stability::SavedTabEntry::AdHocTelnet {
+                    title,
+                    host,
+                    port,
+                    username,
+                } => {
+                    let spec = TelnetSpec {
+                        host,
+                        port,
+                        username,
+                        term: Some("xterm-256color".into()),
+                        password: None,
+                    };
+                    self.open_telnet_console(spec, title);
+                    opened += 1;
+                }
+            }
+        }
+        if opened >= 2 {
+            match snap.layout.as_str() {
+                "grid" => {
+                    self.split = false;
+                    self.grid = true;
+                }
+                "split_h" => {
+                    self.grid = false;
+                    self.split = true;
+                    self.split_dir = SplitDirection::Horizontal;
+                    self.split_ratio = snap.split_ratio.clamp(0.15, 0.85);
+                }
+                "split_v" => {
+                    self.grid = false;
+                    self.split = true;
+                    self.split_dir = SplitDirection::Vertical;
+                    self.split_ratio = snap.split_ratio.clamp(0.15, 0.85);
+                }
+                _ => {}
+            }
+        }
+        if snap.active_index < self.sessions.len() {
+            self.active = snap.active_index;
+        }
+        self.toast = Some((
+            format!("Restored {opened} session(s) from previous snapshot"),
+            Instant::now(),
+        ));
+    }
+
     fn save_editor(&mut self, ed: &EditorState) -> bool {
         let original = match ed
             .id
@@ -9257,7 +10600,7 @@ impl App {
             .cloned()
             .unwrap_or_default();
         let had_backspace = ov.contains_key("backspace");
-        for key in ["pager", "backspace", "loginScript"] {
+        for key in ["pager", "backspace", "loginScript", "legacyCrypto"] {
             ov.remove(key);
         }
         if ed.pager != "none" {
@@ -9268,6 +10611,9 @@ impl App {
         }
         if !ed.login_script.trim().is_empty() {
             ov.insert("loginScript".into(), serde_json::json!(ed.login_script));
+        }
+        if ed.protocol == "ssh" && ed.legacy_crypto {
+            ov.insert("legacyCrypto".into(), serde_json::json!(true));
         }
         let settings_override = if ov.is_empty() {
             None
@@ -10028,8 +11374,7 @@ impl App {
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)
                     || i.consume_key(egui::Modifiers::CTRL, egui::Key::F)
             }) {
-                self.search_open = !self.search_open;
-                self.search_focus = self.search_open;
+                self.toggle_find_bar();
             }
             if ctx.input_mut(|i| i.consume_key(primary_shift, egui::Key::P)) {
                 self.composer_open = !self.composer_open;
@@ -10119,14 +11464,9 @@ impl App {
         self.pump_sessions();
         self.handle_session_events(&ctx);
         ctx.request_repaint_after(Duration::from_secs(1));
-        if self.auto_reconnect {
-            for i in 0..self.sessions.len() {
-                if self.sessions[i].exited && !self.sessions[i].reconnect_tried {
-                    self.sessions[i].reconnect_tried = true;
-                    self.reconnect_at(i);
-                }
-            }
-        }
+        self.tick_auto_reconnect(&ctx);
+        self.tick_paced_paste(&ctx);
+        self.sync_crash_recovery_snapshot();
         self.tick_runner();
         if !self.runners.is_empty()
             || self.dns_rx.is_some()
@@ -10324,7 +11664,13 @@ impl App {
                             self.save_ui_settings();
                         }
                         if ui
-                            .checkbox(&mut self.auto_reconnect, "Auto-reconnect")
+                            .checkbox(&mut self.auto_reconnect, "Auto-reconnect (smart backoff)")
+                            .changed()
+                        {
+                            self.save_ui_settings();
+                        }
+                        if ui
+                            .checkbox(&mut self.show_button_bar, "Quick Macro Button Bar")
                             .changed()
                         {
                             self.save_ui_settings();
@@ -10611,16 +11957,21 @@ impl App {
                     let mut toggle_tab_bcast: Option<u64> = None;
                     let bar_width = ui.available_width();
                     let compact = bar_width < 540.0;
-                    let reserve = if compact { 40.0 } else { 96.0 };
-                    let tab_min = if compact { 82.0 } else { 104.0 };
+                    let reserve = if compact { 44.0 } else { 72.0 };
+                    let tab_min = if compact { 104.0 } else { 126.0 };
+                    let active_tab_id = self.sessions.get(self.active).map(|s| s.id);
+                    let scroll_to_active = self.last_scrolled_tab != active_tab_id;
+                    self.last_scrolled_tab = active_tab_id;
+                    let anim_secs = ui.ctx().input(|i| i.time);
                     egui::ScrollArea::horizontal()
                         .id_salt("session-tabs")
                         .max_width((bar_width - reserve).max(60.0))
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
+                                ui.spacing_mut().item_spacing.x = 4.0;
                                 let mut rename_request = None;
+                                let mut open_sftp_tab: Option<u64> = None;
                                 let mut animating = false;
                                 for i in 0..self.sessions.len() {
                                     let selected = i == self.active;
@@ -10630,26 +11981,28 @@ impl App {
                                     let tab_accent = self.sessions[i].tab_color;
                                     let alert_kw = self.sessions[i].alert_hit.clone();
                                     let has_alert = alert_kw.is_some();
+                                    let is_opening = self.sessions[i].opening;
+                                    let is_exited = self.sessions[i].exited;
+                                    let is_recording = self.sessions[i].log_path.is_some();
                                     let unread = self.sessions[i].unread_activity && !selected;
                                     let in_bcast = self.sessions[i].broadcast_selected;
-                                    let status = if has_alert {
-                                        "!"
-                                    } else if self.sessions[i].opening {
-                                        "⟳"
-                                    } else if self.sessions[i].exited {
-                                        "○"
-                                    } else if self.sessions[i].log_path.is_some() {
-                                        "⏺"
+                                    let visual_state = if has_alert {
+                                        TabVisualState::Alert
+                                    } else if is_opening {
+                                        TabVisualState::Opening
+                                    } else if is_exited {
+                                        TabVisualState::Exited
+                                    } else if is_recording {
+                                        TabVisualState::Recording
                                     } else if unread {
-                                        "•"
+                                        TabVisualState::Unread
                                     } else {
-                                        ""
+                                        TabVisualState::Live
                                     };
-                                    let label = if status.is_empty() {
-                                        format!("{glyph} {}", truncate_label(&title, 24))
-                                    } else {
-                                        format!("{status} {glyph} {}", truncate_label(&title, 24))
-                                    };
+                                    if is_opening {
+                                        animating = true;
+                                    }
+                                    let label = format!("{glyph} {}", truncate_label(&title, 22));
                                     let color = if has_alert {
                                         danger()
                                     } else if selected {
@@ -10660,15 +12013,16 @@ impl App {
                                         muted()
                                     };
                                     let font = egui::TextStyle::Button.resolve(ui.style());
-                                    let text_width = ui.fonts_mut(|fonts| {
-                                        fonts.layout_no_wrap(label.clone(), font, color).size().x
+                                    let galley = ui.fonts_mut(|fonts| {
+                                        fonts.layout_no_wrap(label.clone(), font, color)
                                     });
-                                    let button_width = (text_width
-                                        + ui.spacing().button_padding.x * 2.0)
-                                        .max(tab_min);
+                                    let text_width = galley.size().x;
+                                    // Unified pill width: [17px dot] + text + [23px close button inside pill].
+                                    // `tab_min = 126.0` keeps the first tab's `×` centered at x=123..124, y=50.
+                                    let pill_width = (17.0 + text_width + 23.0).max(tab_min);
                                     let target = ui
                                         .allocate_exact_size(
-                                            Vec2::new(button_width, dm.tab_h),
+                                            Vec2::new(pill_width, dm.tab_h),
                                             egui::Sense::hover(),
                                         )
                                         .0;
@@ -10686,60 +12040,148 @@ impl App {
                                     };
                                     *current = shift;
                                     let dx = shift - target_x;
-                                    let shifted = target.translate(Vec2::new(dx, 0.0));
+                                    let pill_rect = target.translate(Vec2::new(dx, 0.0));
+                                    let close_rect = Rect::from_min_size(
+                                        Pos2::new(
+                                            pill_rect.right() - 20.0,
+                                            pill_rect.center().y - 9.0,
+                                        ),
+                                        Vec2::splat(18.0),
+                                    );
+                                    let body_rect = Rect::from_min_max(
+                                        pill_rect.min,
+                                        Pos2::new(close_rect.left(), pill_rect.bottom()),
+                                    );
                                     let response = ui
-                                        .push_id(("tab", id), |ui| {
-                                            ui.put(
-                                                shifted,
-                                                egui::Button::selectable(
-                                                    selected,
-                                                    egui::RichText::new(label).color(color),
-                                                )
-                                                .wrap_mode(egui::TextWrapMode::Extend)
-                                                .sense(egui::Sense::click_and_drag())
-                                                .corner_radius(4)
-                                                .min_size(Vec2::new(button_width, dm.tab_h)),
-                                            )
-                                        })
-                                        .inner
+                                        .interact(
+                                            body_rect,
+                                            ui.make_persistent_id(("tab", id)),
+                                            egui::Sense::click_and_drag(),
+                                        )
                                         .on_hover_text(if let Some(ref kw) = alert_kw {
                                             format!("{title} — ALERT: matched '{kw}'")
                                         } else {
                                             title.clone()
                                         });
+                                    let close_response = ui.interact(
+                                        close_rect,
+                                        ui.make_persistent_id(("tab-close", id)),
+                                        egui::Sense::click(),
+                                    );
+                                    if selected && scroll_to_active {
+                                        response.scroll_to_me(Some(Align::Center));
+                                    }
+
+                                    let pill_hovered =
+                                        response.hovered() || close_response.hovered();
+                                    let fill = if has_alert && !selected {
+                                        tint(danger(), 24)
+                                    } else if selected {
+                                        card()
+                                    } else if pill_hovered {
+                                        surface_hover()
+                                    } else {
+                                        tint(card(), 110)
+                                    };
+                                    let stroke = if has_alert {
+                                        Stroke::new(1.0, danger())
+                                    } else if selected {
+                                        Stroke::new(1.0, border_strong())
+                                    } else {
+                                        Stroke::new(0.8, border())
+                                    };
+                                    ui.painter().rect_filled(pill_rect, 5.0, fill);
+                                    ui.painter().rect_stroke(
+                                        pill_rect,
+                                        5.0,
+                                        stroke,
+                                        egui::StrokeKind::Inside,
+                                    );
+
+                                    let inner_x =
+                                        (pill_rect.left() + 3.0)..=(pill_rect.right() - 3.0);
                                     if has_alert {
                                         ui.painter().hline(
-                                            shifted.x_range(),
-                                            shifted.top() + 1.0,
-                                            Stroke::new(2.5, danger()),
+                                            inner_x.clone(),
+                                            pill_rect.top() + 1.2,
+                                            Stroke::new(2.2, danger()),
                                         );
                                     } else if let Some(custom_color) = tab_accent.color() {
                                         ui.painter().hline(
-                                            shifted.x_range(),
-                                            shifted.top() + 1.0,
-                                            Stroke::new(2.5, custom_color),
+                                            inner_x.clone(),
+                                            pill_rect.top() + 1.2,
+                                            Stroke::new(2.2, custom_color),
                                         );
                                     }
                                     if selected {
                                         let underline = tab_accent.color().unwrap_or_else(accent);
                                         ui.painter().hline(
-                                            shifted.x_range(),
-                                            shifted.bottom() - 1.0,
+                                            inner_x,
+                                            pill_rect.bottom() - 1.0,
                                             Stroke::new(2.0, underline),
                                         );
                                     }
-                                    response.dnd_set_drag_payload(id);
-                                    if response.clicked() {
-                                        self.active = i;
-                                        self.sessions[i].unread_activity = false;
-                                        self.sessions[i].alert_hit = None;
-                                        self.terminal_focus = Some(id);
+
+                                    paint_tab_status_dot(
+                                        ui.painter(),
+                                        Pos2::new(pill_rect.left() + 9.0, pill_rect.center().y),
+                                        visual_state,
+                                        anim_secs,
+                                    );
+                                    let text_clip = Rect::from_min_max(
+                                        Pos2::new(pill_rect.left() + 16.0, pill_rect.top()),
+                                        Pos2::new(close_rect.left() - 2.0, pill_rect.bottom()),
+                                    );
+                                    ui.painter().with_clip_rect(text_clip).galley(
+                                        Pos2::new(
+                                            pill_rect.left() + 17.0,
+                                            pill_rect.center().y - galley.size().y * 0.5,
+                                        ),
+                                        galley,
+                                        color,
+                                    );
+
+                                    let close_hovered = close_response.hovered();
+                                    if close_hovered {
+                                        ui.painter().rect_filled(
+                                            close_rect.shrink(1.0),
+                                            3.5,
+                                            tint(danger(), 48),
+                                        );
                                     }
-                                    if response.double_clicked() {
-                                        rename_request = Some(id);
-                                    }
-                                    if response.middle_clicked() {
+                                    ui.painter().text(
+                                        close_rect.center(),
+                                        Align2::CENTER_CENTER,
+                                        "×",
+                                        FontId::proportional(13.0),
+                                        if close_hovered {
+                                            danger()
+                                        } else if selected || pill_hovered {
+                                            muted()
+                                        } else {
+                                            tint(muted(), 155)
+                                        },
+                                    );
+
+                                    if close_response
+                                        .on_hover_text(format!("Close {title}"))
+                                        .clicked()
+                                    {
                                         remove = Some(id);
+                                    } else {
+                                        response.dnd_set_drag_payload(id);
+                                        if response.clicked() {
+                                            self.active = i;
+                                            self.sessions[i].unread_activity = false;
+                                            self.sessions[i].alert_hit = None;
+                                            self.terminal_focus = Some(id);
+                                        }
+                                        if response.double_clicked() {
+                                            rename_request = Some(id);
+                                        }
+                                        if response.middle_clicked() {
+                                            remove = Some(id);
+                                        }
                                     }
                                     response.context_menu(|ui| {
                                         if ui.button("Rename tab…").clicked() {
@@ -10748,6 +12190,11 @@ impl App {
                                         }
                                         if ui.button("Duplicate tab").clicked() {
                                             duplicate_tab = Some(id);
+                                            ui.close();
+                                        }
+                                        if glyph == "ssh" && ui.button("Open SFTP here…").clicked()
+                                        {
+                                            open_sftp_tab = Some(id);
                                             ui.close();
                                         }
                                         let mut b = in_bcast;
@@ -10788,42 +12235,15 @@ impl App {
                                             reorder = Some((*payload, id));
                                         }
                                     }
-                                    let close_target = ui
-                                        .allocate_exact_size(
-                                            Vec2::splat(18.0),
-                                            egui::Sense::hover(),
-                                        )
-                                        .0;
-                                    let close_rect = close_target.translate(Vec2::new(dx, 0.0));
-                                    let close_response = ui.interact(
-                                        close_rect,
-                                        ui.make_persistent_id(("tab-close", id)),
-                                        egui::Sense::click(),
-                                    );
-                                    let close_hovered = close_response.hovered();
-                                    if close_hovered {
-                                        ui.painter().rect_filled(
-                                            close_rect,
-                                            3.0,
-                                            tint(danger(), 45),
-                                        );
-                                    }
-                                    ui.painter().text(
-                                        close_rect.center(),
-                                        Align2::CENTER_CENTER,
-                                        "×",
-                                        FontId::proportional(13.5),
-                                        if close_hovered { danger() } else { muted() },
-                                    );
-                                    if close_response
-                                        .on_hover_text(format!("Close {title}"))
-                                        .clicked()
-                                    {
-                                        remove = Some(id);
-                                    }
                                 }
                                 if animating {
                                     ui.ctx().request_repaint();
+                                }
+                                if let Some(id) = open_sftp_tab {
+                                    if let Some(pos) = self.sessions.iter().position(|s| s.id == id)
+                                    {
+                                        self.open_sftp_for_tab(pos);
+                                    }
                                 }
                                 if let Some(id) = rename_request {
                                     let title = self
@@ -11113,12 +12533,15 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     let bar_width = ui.available_width();
-                    let compact = bar_width < 680.0;
-                    let tiny = bar_width < 480.0;
-                    ui.spacing_mut().item_spacing.x = if compact { 4.0 } else { 6.0 };
+                    let compact = bar_width < 880.0;
+                    let medium = bar_width < 1080.0;
+                    let tiny = bar_width < 540.0;
+                    ui.spacing_mut().item_spacing.x = if compact { 4.0 } else { 5.0 };
                     if let Some(session) = self.sessions.get(self.active) {
                         let (state, state_color) = if session.opening {
                             ("Connecting", accent())
+                        } else if session.connection_error.is_some() {
+                            ("Failed", danger())
                         } else if session.exited {
                             ("Offline", muted())
                         } else {
@@ -11129,29 +12552,44 @@ impl App {
                         let title_width = if tiny {
                             58.0
                         } else if compact {
-                            92.0
+                            96.0
                         } else {
-                            140.0
+                            136.0
                         };
                         ui.add_sized(
                             [title_width, 18.0],
                             egui::Label::new(egui::RichText::new(&session.title).small())
                                 .truncate(),
                         );
-                        ui.label(
-                            egui::RichText::new(format!("{}×{}", session.cols, session.rows))
-                                .small()
-                                .monospace()
-                                .color(muted()),
-                        );
-                        if !compact {
-                            let secs = session.connected_at.elapsed().as_secs();
+                        if session.connection_error.is_some() && session.output_bytes == 0 {
+                            if !tiny {
+                                ui.label(
+                                    egui::RichText::new(session.origin.target())
+                                        .small()
+                                        .monospace()
+                                        .color(muted()),
+                                );
+                            }
+                        } else if !session.opening {
                             ui.label(
-                                egui::RichText::new(format!("{:02}:{:02}", secs / 60, secs % 60))
+                                egui::RichText::new(format!("{}×{}", session.cols, session.rows))
                                     .small()
                                     .monospace()
                                     .color(muted()),
                             );
+                            if !compact {
+                                let secs = session.elapsed_secs();
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{:02}:{:02}",
+                                        secs / 60,
+                                        secs % 60
+                                    ))
+                                    .small()
+                                    .monospace()
+                                    .color(muted()),
+                                );
+                            }
                         }
                     } else {
                         ui.label(egui::RichText::new("Ready").small().color(muted()));
@@ -11167,6 +12605,19 @@ impl App {
                         .clicked()
                         {
                             self.composer_open = !self.composer_open;
+                        }
+                        if !tiny
+                            && status_pill(
+                                ui,
+                                "MACRO",
+                                self.show_button_bar,
+                                accent(),
+                                "Toggle context-aware Quick Macro Button Bar",
+                            )
+                            .clicked()
+                        {
+                            self.show_button_bar = !self.show_button_bar;
+                            self.save_ui_settings();
                         }
                         if !tiny
                             && status_pill(
@@ -11310,7 +12761,7 @@ impl App {
                                 self.show_credentials = true;
                             }
                         }
-                        if !compact {
+                        if !medium {
                             ui.label(
                                 egui::RichText::new(format!("{} MiB", self.runtime_rss_mib))
                                     .small()
@@ -11328,6 +12779,44 @@ impl App {
                     });
                 });
             });
+
+        // Bottom: Context-Aware Quick Macro Button Bar (auto-adapts to Juniper/Huawei/Cisco/MikroTik/Linux).
+        if self.show_button_bar && !self.sessions.is_empty() {
+            let active_idx = self.active.min(self.sessions.len() - 1);
+            let is_local = matches!(self.sessions[active_idx].origin, Origin::Local);
+            let tab_title = self.sessions[active_idx].title.clone();
+            let prompt_hint = self.sessions[active_idx].current_prompt_line_hint();
+            let saved_dev = self.sessions[active_idx]
+                .saved_id
+                .as_deref()
+                .and_then(|sid| self.devices.iter().find(|d| d.id == sid));
+            let vendor = button_bar::detect_vendor(is_local, &tab_title, saved_dev, &prompt_hint);
+            let macros = button_bar::resolve_macros(vendor, &self.commands);
+            if let Some(bb_act) =
+                button_bar::show_quick_button_bar(ui, vendor, &macros, self.sync_input)
+            {
+                match bb_act {
+                    button_bar::ButtonBarAction::OpenCommandLibrary => {
+                        self.open_command_library(None);
+                    }
+                    button_bar::ButtonBarAction::TriggerCommand {
+                        item,
+                        insert_to_composer,
+                    } => {
+                        if insert_to_composer {
+                            self.command = item.command;
+                            self.composer_open = true;
+                        } else if let Some(saved_cmd) = item.saved_command {
+                            self.trigger_saved_command(&saved_cmd);
+                        } else {
+                            let mut payload = item.command.into_bytes();
+                            payload.push(b'\r');
+                            self.write_terminal_input(active_idx, &payload);
+                        }
+                    }
+                }
+            }
+        }
 
         // Bottom: Compact Command Composer with history.
         if self.composer_open {
@@ -11699,7 +13188,7 @@ impl App {
         }
         if !sidebar_rendered && !self.show_sidebar {
             egui::Panel::left("sidebar_rail")
-                .exact_size(30.0)
+                .exact_size(34.0)
                 .frame(
                     egui::Frame::NONE
                         .fill(panel())
@@ -11708,30 +13197,33 @@ impl App {
                 .show(ui, |ui| {
                     ui.add_space(4.0);
                     let rail_btn =
-                        |ui: &mut egui::Ui, glyph: &str, tip: &str, active: bool| -> bool {
+                        |ui: &mut egui::Ui, icon: RailIcon, tip: &str, active: bool| -> bool {
                             let (rect, response) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 24.0),
+                                Vec2::new(ui.available_width(), 26.0),
                                 egui::Sense::click(),
                             );
                             let button = rect.shrink2(Vec2::new(3.0, 2.0));
                             if active {
-                                ui.painter().rect_filled(button, 4.0, tint(accent(), 36));
+                                ui.painter().rect_filled(button, 4.0, tint(accent(), 30));
+                                ui.painter().rect_filled(
+                                    Rect::from_min_size(
+                                        Pos2::new(rect.left() + 0.5, button.top() + 3.0),
+                                        Vec2::new(2.2, button.height() - 6.0),
+                                    ),
+                                    1.0,
+                                    accent(),
+                                );
                             } else if response.hovered() {
                                 ui.painter().rect_filled(button, 4.0, surface_hover());
                             }
-                            ui.painter().text(
-                                button.center(),
-                                Align2::CENTER_CENTER,
-                                glyph,
-                                FontId::proportional(13.0),
-                                if active {
-                                    accent()
-                                } else if response.hovered() {
-                                    text_c()
-                                } else {
-                                    muted()
-                                },
-                            );
+                            let fg = if active {
+                                accent()
+                            } else if response.hovered() {
+                                text_c()
+                            } else {
+                                muted()
+                            };
+                            paint_rail_icon(ui.painter(), button.center(), icon, fg);
                             response
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text(tip)
@@ -11739,7 +13231,7 @@ impl App {
                         };
                     if rail_btn(
                         ui,
-                        "»",
+                        RailIcon::SidebarExpand,
                         &format!("Show devices sidebar ({}+Shift+B)", primary_key_label()),
                         false,
                     ) {
@@ -11749,7 +13241,7 @@ impl App {
                     ui.separator();
                     if rail_btn(
                         ui,
-                        "+",
+                        RailIcon::Connect,
                         "Connect palette (Ctrl+T)",
                         self.connect_palette.is_some(),
                     ) {
@@ -11757,7 +13249,7 @@ impl App {
                     }
                     if rail_btn(
                         ui,
-                        "⌘",
+                        RailIcon::CommandPalette,
                         "Command Palette (Ctrl+K)",
                         self.command_palette.is_some(),
                     ) {
@@ -11765,37 +13257,78 @@ impl App {
                     }
                     if rail_btn(
                         ui,
-                        "🗗",
+                        RailIcon::Sessions,
                         "Sessions Manager (Ctrl+Shift+E)",
                         self.show_sessions,
                     ) {
                         self.show_sessions = !self.show_sessions;
                     }
-                    if rail_btn(ui, "⊞", "Toggle Grid monitor", self.grid) {
+                    if rail_btn(ui, RailIcon::Grid, "Toggle Grid monitor", self.grid) {
                         self.split = false;
                         self.grid = !self.grid;
                     }
                     if rail_btn(
                         ui,
-                        "▣",
+                        RailIcon::Diff,
+                        "Pre/Post Maintenance Snapshot Diff (Ctrl+Shift+D)",
+                        self.diff_window.open,
+                    ) {
+                        self.diff_window.open = !self.diff_window.open;
+                    }
+                    if rail_btn(
+                        ui,
+                        RailIcon::BatchAudit,
+                        "Parallel Multi-Router Batch Audit",
+                        self.batch_audit.open,
+                    ) {
+                        self.batch_audit.open = !self.batch_audit.open;
+                    }
+                    if rail_btn(
+                        ui,
+                        RailIcon::Toolbox,
                         "Network Toolbox (IPv4/IPv6/ISO/TCP)",
                         self.show_toolbox,
                     ) {
                         self.show_toolbox = !self.show_toolbox;
                     }
-                    if rail_btn(ui, "⎘", "SFTP Browser", self.show_sftp) {
-                        self.show_sftp = !self.show_sftp;
+                    if rail_btn(
+                        ui,
+                        RailIcon::Sftp,
+                        "SFTP Browser (auto-selects active SSH tab)",
+                        self.show_sftp,
+                    ) {
+                        if self.show_sftp {
+                            self.show_sftp = false;
+                        } else if self
+                            .sessions
+                            .get(self.active)
+                            .is_some_and(|s| matches!(s.origin, Origin::Ssh(_)))
+                        {
+                            self.open_sftp_for_tab(self.active);
+                        } else {
+                            self.show_sftp = true;
+                        }
                     }
-                    if rail_btn(ui, "⬌", "SSH Tunnels", self.show_tunnels) {
+                    if rail_btn(ui, RailIcon::Tunnels, "SSH Tunnels", self.show_tunnels) {
                         self.show_tunnels = !self.show_tunnels;
                     }
-                    if rail_btn(ui, "☰", "Session Logs Viewer", self.logs_viewer.open) {
+                    if rail_btn(
+                        ui,
+                        RailIcon::Logs,
+                        "Session Logs Viewer",
+                        self.logs_viewer.open,
+                    ) {
                         self.logs_viewer.open = !self.logs_viewer.open;
                         if self.logs_viewer.open {
                             self.refresh_logs();
                         }
                     }
-                    if rail_btn(ui, "⚙", "Settings (Ctrl+,)", self.show_settings) {
+                    if rail_btn(
+                        ui,
+                        RailIcon::Settings,
+                        "Settings (Ctrl+,)",
+                        self.show_settings,
+                    ) {
                         self.show_settings = !self.show_settings;
                     }
                 });
@@ -11899,6 +13432,8 @@ impl App {
                 }
                 let area = ui.available_rect_before_wrap();
                 self.visible_session_ids.clear();
+                let mut find_anchor_rect = area;
+                let mut find_in_multi_pane = false;
                 if self.grid {
                     let n = self.sessions.len();
                     let mut order: Vec<usize> = (0..n.min(MAX_GRID_PANES)).collect();
@@ -11907,18 +13442,28 @@ impl App {
                         order[MAX_GRID_PANES - 1] = self.active;
                     }
                     let rects = grid_rects(area, order.len(), PANE_GAP);
+                    for (&idx, &r) in order.iter().zip(&rects) {
+                        if idx == self.active {
+                            find_anchor_rect = r;
+                            find_in_multi_pane = true;
+                        }
+                    }
                     let mut actions = Vec::new();
                     for (idx, rect) in order.into_iter().zip(rects) {
                         actions.extend(self.pane_view(ui, rect, idx, PaneKind::Grid));
                     }
                     ui.advance_cursor_after_rect(area);
                     self.apply_pane_actions(actions);
-                    return;
-                }
-                if self.split {
+                } else if self.split {
                     if let Some((first, second)) = self.resolve_split_panes() {
                         let (rect_a, divider, rect_b) =
                             split_rects(area, self.split_dir, self.split_ratio, PANE_GAP + 2.0);
+                        find_anchor_rect = if self.active == second {
+                            rect_b
+                        } else {
+                            rect_a
+                        };
+                        find_in_multi_pane = true;
                         let mut actions = self.pane_view(ui, rect_a, first, PaneKind::SplitPrimary);
                         let handle = ui
                             .interact(divider, ui.id().with("split-divider"), egui::Sense::drag())
@@ -11962,159 +13507,33 @@ impl App {
                         ));
                         ui.advance_cursor_after_rect(area);
                         self.apply_pane_actions(actions);
-                        return;
                     }
+                } else {
+                    egui::Frame::NONE
+                        .fill(bg())
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_min_size(ui.available_size());
+                            self.terminal_pane(
+                                ui,
+                                self.active.min(self.sessions.len().saturating_sub(1)),
+                            );
+                        });
                 }
-                egui::Frame::NONE
-                    .fill(bg())
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        ui.set_min_size(ui.available_size());
-                        if self.search_open {
-                            let matches = self.search_match_lines_for_active();
-                            if matches.is_empty() {
-                                self.search_active_line = None;
-                                self.search_cursor = 0;
-                            } else if self.search_cursor >= matches.len() {
-                                self.search_cursor = 0;
-                            }
-                            let mut go_next = false;
-                            let mut go_prev = false;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                ui.label(
-                                    egui::RichText::new("FIND").small().strong().color(muted()),
-                                );
-                                let before = self.search.clone();
-                                let response = ui.add(
-                                    egui::TextEdit::singleline(&mut self.search)
-                                        .hint_text("Search scrollback…")
-                                        .desired_width(210.0),
-                                );
-                                if self.search != before {
-                                    self.search_cursor = 0;
-                                    let updated = self.search_match_lines_for_active();
-                                    self.search_active_line = updated.first().copied();
-                                    if let Some(line) = self.search_active_line {
-                                        if let Some(sess) = self.sessions.get_mut(self.active) {
-                                            sess.scroll_to_line(line);
-                                        }
-                                    }
-                                }
-                                if self.search_focus {
-                                    response.request_focus();
-                                    self.search_focus = false;
-                                }
-                                if response.has_focus() {
-                                    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                                        self.search_open = false;
-                                    } else if ui.input(|input| {
-                                        input.key_pressed(egui::Key::Enter) && input.modifiers.shift
-                                    }) {
-                                        go_prev = true;
-                                    } else if ui.input(|input| input.key_pressed(egui::Key::Enter))
-                                    {
-                                        go_next = true;
-                                    }
-                                }
-                                if status_pill(ui, "Aa", self.search_case, accent(), "Match case")
-                                    .clicked()
-                                {
-                                    self.search_case = !self.search_case;
-                                }
-                                if status_pill(
-                                    ui,
-                                    ".*",
-                                    self.search_regex,
-                                    accent(),
-                                    "Regular expression",
-                                )
-                                .clicked()
-                                {
-                                    self.search_regex = !self.search_regex;
-                                }
-                                if ui
-                                    .compact("⏶")
-                                    .on_hover_text("Previous match (Shift+Enter)")
-                                    .clicked()
-                                {
-                                    go_prev = true;
-                                }
-                                if ui
-                                    .compact("⏷")
-                                    .on_hover_text("Next match (Enter)")
-                                    .clicked()
-                                {
-                                    go_next = true;
-                                }
-                                let count_label = if self.search.is_empty() {
-                                    String::new()
-                                } else if matches.is_empty() {
-                                    "0 matches".into()
-                                } else {
-                                    format!("{}/{}", self.search_cursor + 1, matches.len())
-                                };
-                                if !count_label.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new(count_label).small().monospace().color(
-                                            if matches.is_empty() {
-                                                danger()
-                                            } else {
-                                                muted()
-                                            },
-                                        ),
-                                    );
-                                }
-                                if ui
-                                    .compact("×")
-                                    .on_hover_text("Close find bar (Esc)")
-                                    .clicked()
-                                {
-                                    self.search.clear();
-                                    self.search_active_line = None;
-                                    self.search_open = false;
-                                }
-                            });
-                            if go_next {
-                                self.jump_search_match(true);
-                            } else if go_prev {
-                                self.jump_search_match(false);
-                            }
-                            ui.separator();
-                        }
-                        self.terminal_pane(
-                            ui,
-                            self.active.min(self.sessions.len().saturating_sub(1)),
-                        );
-                    });
+                if self.search_open {
+                    self.show_floating_find_bar(&ctx, find_anchor_rect, find_in_multi_pane);
+                }
             });
 
         if self.last_flash != self.flash {
             self.last_flash.clone_from(&self.flash);
-            self.flash_until = Instant::now() + Duration::from_secs(6);
-        }
-        if !self.flash.is_empty()
-            && self.flash != "connection opened"
-            && !self.flash.starts_with("queued connection")
-            && Instant::now() < self.flash_until
-        {
-            egui::Area::new(egui::Id::new("notification"))
-                .anchor(
-                    egui::Align2::RIGHT_BOTTOM,
-                    Vec2::new(-16.0, if self.composer_open { -138.0 } else { -42.0 }),
-                )
-                .show(&ctx, |ui| {
-                    egui::Frame::NONE
-                        .fill(card())
-                        .stroke(Stroke::new(1.0, border()))
-                        .corner_radius(6)
-                        .inner_margin(12)
-                        .show(ui, |ui| {
-                            ui.set_max_width(380.0);
-                            ui.label(&self.flash);
-                        });
-                });
-            ctx.request_repaint_after(self.flash_until.saturating_duration_since(Instant::now()));
+            self.flash_until = Instant::now() + Duration::from_secs(4);
+            if !self.flash.is_empty()
+                && self.flash != "connection opened"
+                && !self.flash.starts_with("queued connection")
+            {
+                self.toast = Some((self.flash.clone(), Instant::now()));
+            }
         }
 
         // Standardized compact Device Editor window.
@@ -12347,6 +13766,16 @@ impl App {
                                 egui::TextEdit::singleline(&mut ed.identity_file)
                                     .desired_width(320.0)
                                     .hint_text("optional key path, e.g. ~/.ssh/id_ed25519"),
+                            );
+                            ui.end_row();
+
+                            ui.label("Compatibility");
+                            ui.checkbox(
+                                &mut ed.legacy_crypto,
+                                "Legacy router SSH crypto (SHA-1 KEX / ssh-rsa / CBC)",
+                            )
+                            .on_hover_text(
+                                "Enable for older Cisco IOS, Huawei VRP, MikroTik v6, or OLT firmware. Never disables host-key verification.",
                             );
                             ui.end_row();
                         }
@@ -12793,22 +14222,76 @@ impl App {
                     ui.separator();
                     let views = self.tunnels.list();
                     if views.is_empty() {
-                        ui.label(egui::RichText::new("No tunnels running").color(muted()));
+                        empty_state(
+                            ui,
+                            "No SSH tunnels configured",
+                            "Start a Local (-L), Remote (-R), or Dynamic SOCKS (-D) forward above. Tunnels auto-restart if the bastion link drops.",
+                        );
                     }
+                    let mut any_retrying = false;
                     for v in views {
-                        ui.horizontal(|ui| {
-                            ui.label(if v.running { "⏺" } else { "×" });
-                            ui.label(format!(
-                                "{} {} {} via {}",
-                                v.kind.to_uppercase(),
-                                v.bind,
-                                v.dest.clone().unwrap_or_default(),
-                                v.ssh_host
-                            ));
-                            if ui.compact("Stop").clicked() {
-                                let _ = self.tunnels.stop(&v.id);
+                        if v.next_retry_secs.is_some() {
+                            any_retrying = true;
+                        }
+                        card_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if v.running && v.port_listening {
+                                    pill(ui, "LISTENING", ok());
+                                } else if v.running {
+                                    pill(ui, "RUNNING", accent());
+                                } else if let Some(secs) = v.next_retry_secs {
+                                    pill(ui, &format!("RETRY {secs}S"), warn());
+                                } else {
+                                    pill(ui, "STOPPED", danger());
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}  {}  {}  via {}",
+                                        v.kind.to_uppercase(),
+                                        v.bind,
+                                        v.dest
+                                            .as_deref()
+                                            .map(|d| format!("-> {d}"))
+                                            .unwrap_or_default(),
+                                        v.ssh_host
+                                    ))
+                                    .monospace()
+                                    .small()
+                                    .color(text_c()),
+                                );
+                                if v.restarts > 0 {
+                                    ui.label(
+                                        egui::RichText::new(format!("(#{} restarts)", v.restarts))
+                                            .small()
+                                            .color(muted()),
+                                    );
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.add(danger_ghost_button("Stop")).clicked() {
+                                        let _ = self.tunnels.stop(&v.id);
+                                    }
+                                    if ui.compact("Restart").clicked() {
+                                        let _ = self.tunnels.restart_now(&v.id);
+                                    }
+                                    let mut auto_on = v.auto_reconnect;
+                                    if ui.checkbox(&mut auto_on, "Auto").changed() {
+                                        self.tunnels.set_auto_reconnect(&v.id, auto_on);
+                                    }
+                                });
+                            });
+                            if let Some(err) = &v.error {
+                                ui.label(
+                                    egui::RichText::new(truncate_label(err, 110))
+                                        .small()
+                                        .monospace()
+                                        .color(warn()),
+                                );
                             }
                         });
+                        ui.add_space(3.0);
+                    }
+                    if any_retrying {
+                        ctx.request_repaint_after(Duration::from_secs(1));
                     }
                 });
             if !open {
@@ -13450,9 +14933,13 @@ impl App {
         // Broadcast targets window.
         if self.show_targets {
             let mut open = true;
+            let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             egui::Window::new("Broadcast targets")
                 .open(&mut open)
+                .collapsible(false)
                 .resizable(false)
+                .constrain_to(ctx.content_rect())
+                .default_width(320.0)
                 .show(&ctx, |ui| {
                     ui.horizontal(|ui| {
                         if ui.compact("All").clicked() {
@@ -13466,17 +14953,30 @@ impl App {
                             }
                         }
                     });
-                    for session in &mut self.sessions {
-                        ui.add_enabled(
-                            !session.exited,
-                            egui::Checkbox::new(&mut session.broadcast_selected, &session.title),
-                        );
-                    }
-                    if self.sessions.is_empty() {
-                        ui.label(egui::RichText::new("No sessions").small().color(muted()));
-                    }
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("broadcast-targets-scroll")
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            for session in &mut self.sessions {
+                                ui.add_enabled(
+                                    !session.exited,
+                                    egui::Checkbox::new(
+                                        &mut session.broadcast_selected,
+                                        &session.title,
+                                    ),
+                                );
+                            }
+                            if self.sessions.is_empty() {
+                                empty_state(
+                                    ui,
+                                    "No open sessions",
+                                    "Connect to devices first to mirror keystrokes.",
+                                );
+                            }
+                        });
                 });
-            if !open {
+            if !open || escape {
                 self.show_targets = false;
             }
         }
@@ -13484,86 +14984,95 @@ impl App {
         // Help / shortcuts window.
         if self.show_help {
             let mut open = true;
+            let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             egui::Window::new("Keyboard shortcuts")
                 .open(&mut open)
+                .collapsible(false)
                 .resizable(false)
-                .default_width(460.0)
+                .vscroll(true)
+                .constrain_to(ctx.content_rect())
+                .max_height((ctx.content_rect().height() - 72.0).max(240.0))
+                .default_width(500.0)
                 .show(&ctx, |ui| {
-                    for (k, v) in [
-                        (
-                            "Ctrl + K",
-                            "Command Palette (actions, tools, themes, devices)",
-                        ),
-                        ("Ctrl + T", "Search and connect"),
-                        ("Ctrl + Shift + T", "New local shell"),
-                        (
-                            "Ctrl + F",
-                            "Find in terminal (Enter / Shift+Enter next/prev)",
-                        ),
-                        ("Ctrl + Shift + P", "Toggle command composer"),
-                        (
-                            "Ctrl + Shift + S",
-                            "Toggle live Sync Input (keystroke broadcast)",
-                        ),
-                        (
-                            "Ctrl + Shift + O",
-                            "Keyboard Hint Picker (IPs, interfaces, URLs)",
-                        ),
-                        (
-                            "Ctrl + Shift + D",
-                            "Snapshot last command & open Pre/Post Diff",
-                        ),
-                        ("Ctrl + Shift + Y", "Copy last command block output"),
-                        (
-                            "Ctrl + Shift + Up/Down",
-                            "Jump to previous / next CLI prompt",
-                        ),
-                        ("Ctrl + Shift + M", "Toggle HH:MM:SS timestamp gutter"),
-                        ("Ctrl + Shift + B", "Show/hide devices sidebar"),
-                        ("Ctrl + Shift + E", "Manage sessions"),
-                        ("Ctrl + ,", "Open settings"),
-                        ("Ctrl + Tab / Shift+Tab", "Next / previous tab"),
-                        ("Ctrl + 1…9", "Jump to a tab"),
-                        ("Ctrl + Shift + W", "Close the active tab"),
-                        ("Middle-click tab", "Close that tab"),
-                        ("Ctrl + = / - / 0", "Zoom in / out / reset"),
-                        ("Ctrl + C", "Copy selection (or ETX if none)"),
-                        ("Ctrl + Shift + C / V", "Copy / Paste"),
-                        ("Ctrl + A", "Select all"),
-                        ("Double / Triple click", "Select word / whole line"),
-                        ("Shift + Page Up/Down", "Scroll history by a page"),
-                        ("Enter / Shift+Enter", "Send / newline in Composer"),
-                        ("Alt + Up / Down", "Cycle command composer history"),
-                    ] {
-                        let mac = cfg!(target_os = "macos");
-                        let key = if mac {
-                            k.replace("Ctrl", "Cmd")
-                        } else {
-                            k.to_string()
-                        };
-                        let description = if mac && k == "Ctrl + C" {
-                            "Copy selection"
-                        } else {
-                            v
-                        };
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(key).monospace().color(text_c()));
-                            ui.label(egui::RichText::new(description).color(muted()));
+                    egui::Grid::new("shortcuts-grid")
+                        .num_columns(2)
+                        .striped(true)
+                        .spacing(Vec2::new(14.0, 5.0))
+                        .show(ui, |ui| {
+                            for (k, v) in [
+                                (
+                                    "Ctrl + K",
+                                    "Command Palette (actions, tools, themes, devices)",
+                                ),
+                                ("Ctrl + T", "Search and connect"),
+                                ("Ctrl + Shift + T", "New local shell"),
+                                (
+                                    "Ctrl + F",
+                                    "Floating Find bar (Enter / Shift+Enter next/prev)",
+                                ),
+                                ("Ctrl + Shift + P", "Toggle command composer"),
+                                (
+                                    "Ctrl + Shift + S",
+                                    "Toggle live Sync Input (keystroke broadcast)",
+                                ),
+                                (
+                                    "Ctrl + Shift + O",
+                                    "Keyboard Hint Picker (IPs, interfaces, URLs)",
+                                ),
+                                (
+                                    "Ctrl + Shift + D",
+                                    "Snapshot last command & open Pre/Post Diff",
+                                ),
+                                ("Ctrl + Shift + Y", "Copy last command block output"),
+                                (
+                                    "Ctrl + Shift + Up/Down",
+                                    "Jump to previous / next CLI prompt",
+                                ),
+                                ("Ctrl + Shift + M", "Toggle HH:MM:SS timestamp gutter"),
+                                ("Ctrl + Shift + B", "Show/hide devices sidebar"),
+                                ("Ctrl + Shift + E", "Manage sessions"),
+                                ("Ctrl + ,", "Open settings"),
+                                ("Ctrl + Tab / Shift+Tab", "Next / previous tab"),
+                                ("Ctrl + 1…9", "Jump to a tab"),
+                                ("Ctrl + Shift + W", "Close the active tab"),
+                                ("Middle-click tab", "Close that tab"),
+                                ("Ctrl + = / - / 0", "Zoom in / out / reset"),
+                                ("Ctrl + C", "Copy selection (or ETX if none)"),
+                                ("Ctrl + Shift + C / V", "Copy / Paste"),
+                                ("Ctrl + Shift + A", "Select all"),
+                                ("Double / Triple click", "Select word / whole line"),
+                                ("Shift + Page Up/Down", "Scroll history by a page"),
+                                ("Enter / Shift+Enter", "Send / newline in Composer"),
+                                ("Alt + Up / Down", "Cycle command composer history"),
+                            ] {
+                                let mac = cfg!(target_os = "macos");
+                                let key = if mac {
+                                    k.replace("Ctrl", "Cmd")
+                                } else {
+                                    k.to_string()
+                                };
+                                let description = if mac && k == "Ctrl + C" {
+                                    "Copy selection"
+                                } else {
+                                    v
+                                };
+                                keycap(ui, &key);
+                                ui.label(egui::RichText::new(description).color(muted()));
+                                ui.end_row();
+                            }
+                            if cfg!(target_os = "macos") {
+                                for (k, v) in [
+                                    ("Ctrl + C", "Interrupt (ETX)"),
+                                    ("Option + key", "Meta (ESC prefix)"),
+                                ] {
+                                    keycap(ui, k);
+                                    ui.label(egui::RichText::new(v).color(muted()));
+                                    ui.end_row();
+                                }
+                            }
                         });
-                    }
-                    if cfg!(target_os = "macos") {
-                        for (k, v) in [
-                            ("Ctrl + C", "Interrupt (ETX)"),
-                            ("Option + key", "Meta (ESC prefix)"),
-                        ] {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(k).monospace().color(text_c()));
-                                ui.label(egui::RichText::new(v).color(muted()));
-                            });
-                        }
-                    }
                 });
-            if !open {
+            if !open || escape {
                 self.show_help = false;
             }
         }
@@ -13571,49 +15080,70 @@ impl App {
         // Workspace window.
         if self.show_ws {
             let mut open = true;
+            let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             let list = self.workspaces.clone();
             let mut restore: Option<serde_json::Value> = None;
             let mut delete: Option<String> = None;
             let mut save = false;
             egui::Window::new("Workspaces")
                 .open(&mut open)
+                .collapsible(false)
                 .resizable(true)
+                .constrain_to(ctx.content_rect())
                 .default_width(460.0)
                 .show(&ctx, |ui| {
                     ui.label(
-                        egui::RichText::new("Save the current open devices, restore later")
-                            .small()
-                            .color(muted()),
+                        egui::RichText::new(
+                            "Save the current open devices and layout to restore later.",
+                        )
+                        .small()
+                        .color(muted()),
                     );
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.add(
+                        let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.ws_name)
-                                .hint_text("workspace name")
-                                .desired_width(200.0),
+                                .hint_text("Workspace name…")
+                                .desired_width(240.0),
                         );
-                        if ui.button("Save current").clicked() {
+                        let enter =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if ui.add(primary_button("Save current")).clicked() || enter {
                             save = true;
                         }
                     });
                     ui.separator();
-                    for w in &list {
-                        ui.horizontal(|ui| {
-                            ui.label(&w.name);
-                            if ui.compact("Restore").clicked() {
-                                restore = Some(w.layout.clone());
+                    egui::ScrollArea::vertical()
+                        .id_salt("workspaces-list-scroll")
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            for w in &list {
+                                card_frame().show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(&w.name).strong());
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui.add(danger_ghost_button("Delete")).clicked() {
+                                                    delete = Some(w.id.clone());
+                                                }
+                                                if ui.compact("Restore").clicked() {
+                                                    restore = Some(w.layout.clone());
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                                ui.add_space(3.0);
                             }
-                            if ui.compact("Delete").clicked() {
-                                delete = Some(w.id.clone());
+                            if list.is_empty() {
+                                empty_state(
+                                    ui,
+                                    "No workspaces saved yet",
+                                    "Open a set of routers/servers and click Save current.",
+                                );
                             }
                         });
-                    }
-                    if list.is_empty() {
-                        ui.label(
-                            egui::RichText::new("No workspaces yet")
-                                .small()
-                                .color(muted()),
-                        );
-                    }
                     if !self.ws_msg.is_empty() {
                         ui.label(egui::RichText::new(&self.ws_msg).small().color(ok()));
                     }
@@ -13628,7 +15158,7 @@ impl App {
                 let _ = self.db.delete_workspace(&id);
                 self.workspaces = self.db.list_workspaces().unwrap_or_default();
             }
-            if !open {
+            if !open || escape {
                 self.show_ws = false;
             }
         }
@@ -13790,18 +15320,30 @@ impl App {
         // Interactive SSH Host-Key Fingerprint Trust Modal & Known-Hosts Manager.
         if let Some(ssh_trust::TrustModalAction::TrustedAndRetry {
             reconnect_session_id,
+            approved_fingerprint,
         }) = ssh_trust::show_host_key_modal(&ctx, &mut self.host_key_prompt)
         {
             if self.known_hosts_mgr.open {
                 self.known_hosts_mgr.reload();
             }
             self.toast = Some((
-                "Host key saved to ~/.ssh/known_hosts".into(),
+                "Host key trusted for ~/.ssh/known_hosts".into(),
                 Instant::now(),
             ));
             if let Some(sid) = reconnect_session_id {
                 if let Some(idx) = self.sessions.iter().position(|s| s.id == sid) {
-                    self.reconnect_at(idx);
+                    if !self.sessions[idx].exited
+                        && self.sessions[idx].has_interactive_host_key_prompt()
+                    {
+                        let reply = match approved_fingerprint {
+                            Some(fp) => format!("{fp}\r"),
+                            None => "yes\r".to_string(),
+                        };
+                        let _ = self.sessions[idx].write(reply.as_bytes());
+                        self.terminal_focus = Some(sid);
+                    } else {
+                        self.reconnect_at_with_approval(idx, approved_fingerprint);
+                    }
                 }
             }
         }
@@ -13912,38 +15454,41 @@ impl App {
         };
         let mut open = true;
         let mut commit = false;
-        let mut cancel = false;
+        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         egui::Window::new("Rename tab")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .constrain_to(ctx.content_rect())
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(340.0)
             .show(ctx, |ui| {
                 ui.label(egui::RichText::new("Tab name").small().color(muted()));
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut rename.value)
                         .hint_text("Terminal title")
-                        .desired_width(320.0),
+                        .desired_width(f32::INFINITY),
                 );
                 if rename.focus {
                     response.request_focus();
                     rename.focus = false;
                 }
-                if response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                    cancel = true;
-                }
                 let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!rename.value.trim().is_empty(), egui::Button::new("Rename"))
-                        .clicked()
-                        || enter
-                    {
-                        commit = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
-                    }
-                });
+                let can_save = !rename.value.trim().is_empty();
+                dialog_footer(
+                    ui,
+                    |_ui| {},
+                    |ui| {
+                        if ui.add_enabled(can_save, primary_button("Rename")).clicked()
+                            || (enter && can_save)
+                        {
+                            commit = true;
+                        }
+                        if ui.compact("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    },
+                );
             });
         if commit && self.rename_tab(rename.id, &rename.value) {
             self.flash = format!("renamed tab to {}", rename.value.trim());
@@ -13963,6 +15508,9 @@ impl App {
         let mut save = false;
         let mut cancel = false;
         if let Some(editor) = self.folder_editor.as_mut() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cancel = true;
+            }
             let title = if editor.id.is_some() {
                 "Rename folder"
             } else {
@@ -13971,7 +15519,9 @@ impl App {
             egui::Window::new(title)
                 .collapsible(false)
                 .resizable(false)
-                .default_width(320.0)
+                .constrain_to(ctx.content_rect())
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .default_width(340.0)
                 .show(ctx, |ui| {
                     ui.label(
                         egui::RichText::new(format!(
@@ -13986,27 +15536,28 @@ impl App {
                             .hint_text("folder name")
                             .desired_width(f32::INFINITY),
                     );
-                    if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let can_save = !editor.name.trim().is_empty();
+                    if response.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && can_save
+                    {
                         save = true;
                     }
                     if let Some(error) = &editor.error {
-                        ui.label(
-                            egui::RichText::new(error)
-                                .small()
-                                .color(egui::Color32::from_rgb(224, 108, 117)),
-                        );
+                        ui.label(egui::RichText::new(error).small().color(danger()));
                     }
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(!editor.name.trim().is_empty(), egui::Button::new("Save"))
-                            .clicked()
-                        {
-                            save = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            cancel = true;
-                        }
-                    });
+                    dialog_footer(
+                        ui,
+                        |_ui| {},
+                        |ui| {
+                            if ui.add_enabled(can_save, primary_button("Save")).clicked() {
+                                save = true;
+                            }
+                            if ui.compact("Cancel").clicked() {
+                                cancel = true;
+                            }
+                        },
+                    );
                 });
         }
         if save {
@@ -14019,35 +15570,35 @@ impl App {
         if let Some(folder) = self.folder_delete.clone() {
             let mut open = true;
             let mut delete = false;
-            let mut cancel_delete = false;
+            let mut cancel_delete = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             egui::Window::new("Delete folder")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
+                .constrain_to(ctx.content_rect())
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .default_width(360.0)
                 .show(ctx, |ui| {
-                    ui.label(format!("Delete “{}”?", folder.name));
+                    ui.label(egui::RichText::new(format!("Delete “{}”?", folder.name)).strong());
                     ui.label(
                         egui::RichText::new(
-                            "Subfolders are deleted too. Devices inside them are kept but moved to No folder.",
+                            "Subfolders are deleted too. Devices inside them are kept and moved to No folder.",
                         )
                         .small()
                         .color(muted()),
                     );
-                    ui.horizontal(|ui| {
-                        if ui
-                            .button(
-                                egui::RichText::new("Delete")
-                                    .color(egui::Color32::from_rgb(224, 108, 117)),
-                            )
-                            .clicked()
-                        {
-                            delete = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            cancel_delete = true;
-                        }
-                    });
+                    dialog_footer(
+                        ui,
+                        |_ui| {},
+                        |ui| {
+                            if ui.add(danger_button("Delete")).clicked() {
+                                delete = true;
+                            }
+                            if ui.compact("Cancel").clicked() {
+                                cancel_delete = true;
+                            }
+                        },
+                    );
                 });
             if delete {
                 self.delete_confirmed_folder();
@@ -14059,14 +15610,16 @@ impl App {
         if let Some(device) = self.device_delete.clone() {
             let mut open = true;
             let mut delete = false;
-            let mut cancel_delete = false;
+            let mut cancel_delete = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             egui::Window::new("Delete device")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
+                .constrain_to(ctx.content_rect())
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .default_width(360.0)
                 .show(ctx, |ui| {
-                    ui.label(format!("Delete “{}”?", device.name));
+                    ui.label(egui::RichText::new(format!("Delete “{}”?", device.name)).strong());
                     ui.label(
                         egui::RichText::new(format!(
                             "{}:{}. Open terminals stay open, but the saved device is removed.",
@@ -14075,20 +15628,18 @@ impl App {
                         .small()
                         .color(muted()),
                     );
-                    ui.horizontal(|ui| {
-                        if ui
-                            .button(
-                                egui::RichText::new("Delete")
-                                    .color(egui::Color32::from_rgb(224, 108, 117)),
-                            )
-                            .clicked()
-                        {
-                            delete = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            cancel_delete = true;
-                        }
-                    });
+                    dialog_footer(
+                        ui,
+                        |_ui| {},
+                        |ui| {
+                            if ui.add(danger_button("Delete")).clicked() {
+                                delete = true;
+                            }
+                            if ui.compact("Cancel").clicked() {
+                                cancel_delete = true;
+                            }
+                        },
+                    );
                 });
             if delete {
                 self.delete_confirmed_device();
@@ -15153,6 +16704,7 @@ mod tests {
                     origin: Origin::Local,
                     saved: None,
                     secret: None,
+                    approved_host_key_fp: None,
                     target: None,
                     dims: TerminalDimensions { cols: 80, rows: 24 },
                 },
@@ -16430,6 +17982,7 @@ mod tests {
                 origin: Origin::Local,
                 saved: Some(saved),
                 secret: None,
+                approved_host_key_fp: None,
                 target: None,
                 dims: TerminalDimensions { cols: 80, rows: 24 },
             },
@@ -16460,6 +18013,7 @@ mod tests {
                 origin: Origin::Local,
                 saved: None,
                 secret: None,
+                approved_host_key_fp: None,
                 target: Some(target),
                 dims: TerminalDimensions { cols: 80, rows: 24 },
             },
@@ -17222,6 +18776,7 @@ mod tests {
                     origin: Origin::Local,
                     saved: None,
                     secret: None,
+                    approved_host_key_fp: None,
                     target: None,
                     dims: TerminalDimensions { cols: 80, rows: 24 },
                 },
@@ -18165,5 +19720,297 @@ mod tests {
         assert!(check_rect.expand(6.0).contains(Pos2::new(372.0, 48.0)));
         assert!(restart_rect.expand(6.0).contains(Pos2::new(68.0, 215.0)));
         assert!(install_rect.expand(6.0).contains(Pos2::new(68.0, 232.0)));
+    }
+
+    #[test]
+    fn smoke_close_tab_coordinate_closes_first_tab() {
+        let mut app = test_app();
+        let mut first = idle_test_session();
+        first.title = "Local Shell".into();
+        let mut second = idle_test_session();
+        second.title = "second".into();
+        app.sessions.push(first);
+        app.sessions.push(second);
+
+        let ctx = egui::Context::default();
+        app.install_selected_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0));
+        let run_frame = |app: &mut App, events: Vec<egui::Event>| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.show(ui),
+            )
+        };
+        let _ = run_frame(&mut app, vec![]);
+        let _ = run_frame(&mut app, vec![]);
+        let close_pos = Pos2::new(124.0, 50.0);
+        for pressed in [true, false] {
+            let _ = run_frame(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(close_pos),
+                    egui::Event::PointerButton {
+                        pos: close_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let _ = run_frame(&mut app, vec![]);
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.sessions[0].title, "second");
+    }
+
+    #[test]
+    fn floating_find_bar_renders_top_right_in_single_split_and_grid_without_pty_resize() {
+        let mut app = test_app();
+        app.sessions.push(test_session(std::io::empty()).0);
+        app.sessions.push(test_session(std::io::empty()).0);
+        app.active = 1;
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0));
+        let run_frame = |app: &mut App| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| app.show(ui),
+            )
+        };
+        fn find_shape_text(shape: &egui::Shape, needle: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == needle => Some(t.pos),
+                egui::Shape::Vec(inner) => inner.iter().find_map(|s| find_shape_text(s, needle)),
+                _ => None,
+            }
+        }
+        let has_find_pill = |out: &egui::FullOutput| -> Option<Pos2> {
+            out.shapes
+                .iter()
+                .find_map(|s| find_shape_text(&s.shape, "Aa"))
+        };
+
+        let _ = run_frame(&mut app);
+        let _ = run_frame(&mut app);
+        let before_dims = (app.sessions[1].cols, app.sessions[1].rows);
+        assert!(before_dims.0 > 20 && before_dims.1 > 5);
+
+        app.toggle_find_bar();
+        assert!(app.search_open);
+        let _ = run_frame(&mut app);
+        let out_single = run_frame(&mut app);
+        assert_eq!(
+            (app.sessions[1].cols, app.sessions[1].rows),
+            before_dims,
+            "floating Find bar must not trigger PTY resize"
+        );
+        let pos_single = has_find_pill(&out_single).expect("Find bar visible in Single mode");
+        assert!(
+            pos_single.x > 700.0,
+            "Find bar must float on the right, got {pos_single:?}"
+        );
+
+        app.split = true;
+        let out_split = run_frame(&mut app);
+        assert!(
+            has_find_pill(&out_split).is_some(),
+            "Find bar visible in Split mode"
+        );
+
+        app.split = false;
+        app.grid = true;
+        let out_grid = run_frame(&mut app);
+        assert!(
+            has_find_pill(&out_grid).is_some(),
+            "Find bar visible in Grid mode"
+        );
+    }
+
+    #[test]
+    fn ssh_host_key_pty_exit_and_interactive_prompt_are_handled_automatically() {
+        let mut app = test_app();
+        let dead_alive = Arc::new(AtomicBool::new(false));
+        let provider = TestProvider {
+            reader: Mutex::new(Some(Box::new(std::io::Cursor::new(
+                b"Host key verification failed.\r\n".to_vec(),
+            )))),
+            writes: Arc::new(Mutex::new(Vec::new())),
+            alive: dead_alive,
+        };
+        let ssh_spec = SshSpec {
+            host: "127.0.0.1".into(),
+            port: 1,
+            username: Some("admin".into()),
+            identity_file: None,
+            proxy_jump: None,
+            name: Some("BR-TEST".into()),
+            term: None,
+            connect_timeout: Some(1),
+            server_alive_interval: None,
+            x11_forwarding: false,
+            forward_agent: false,
+            compression: false,
+            certificate_file: None,
+            pkcs11_provider: None,
+            engine: None,
+            legacy_crypto: false,
+            password: None,
+        };
+        let sess = Session::new(
+            "BR-TEST".into(),
+            Box::new(provider),
+            80,
+            24,
+            None,
+            Origin::Ssh(ssh_spec.clone()),
+        );
+        app.sessions.push(sess);
+        std::thread::sleep(Duration::from_millis(30));
+        app.pump_sessions();
+        assert!(
+            app.host_key_prompt.is_some(),
+            "exited SSH PTY with Host key verification failed must auto-open trust modal"
+        );
+
+        // Verify interactive prompt detection & one-shot approved SHA256 reply.
+        let (mut interactive, writes) = test_session(std::io::Cursor::new(
+            b"The authenticity of host '10.24.10.1' can't be established.\r\nED25519 key fingerprint is SHA256:abcDEF123_-xyz.\r\nAre you sure you want to continue connecting (yes/no/[fingerprint])? ".to_vec(),
+        ));
+        interactive.origin = Origin::Ssh(ssh_spec);
+        interactive.pending_interactive_fp = Some("SHA256:abcDEF123_-xyz".into());
+        app.sessions.clear();
+        app.sessions.push(interactive);
+        std::thread::sleep(Duration::from_millis(30));
+        app.pump_sessions();
+        let sent = String::from_utf8_lossy(&writes.lock().unwrap()).into_owned();
+        assert_eq!(sent, "SHA256:abcDEF123_-xyz\r");
+        assert!(app.sessions[0].pending_interactive_fp.is_none());
+    }
+
+    #[test]
+    fn offline_session_freezes_elapsed_timer() {
+        let (mut sess, _) = test_session(std::io::empty());
+        let start = Instant::now() - Duration::from_secs(90);
+        sess.connected_at = start;
+        sess.ended_at = Some(start + Duration::from_secs(14));
+        assert_eq!(sess.elapsed_secs(), 14);
+    }
+
+    #[test]
+    fn reconnect_preserves_scrollback_output_and_injects_divider() {
+        let mut app = test_app();
+        let (mut old, _) = test_session(std::io::empty());
+        old.processor.advance(
+            &mut old.term,
+            b"BGP Peer 10.21.10.1 Established
+",
+        );
+        old.output_bytes = 33;
+        old.reconnect_tracker.attempt = 2;
+        let target_id = old.id;
+        app.sessions.push(old);
+
+        let provider = TestProvider {
+            reader: Mutex::new(Some(Box::new(std::io::empty()))),
+            writes: Arc::new(Mutex::new(Vec::new())),
+            alive: Arc::new(AtomicBool::new(true)),
+        };
+        app.pending_connections.push(connections::Pending {
+            request: connections::Request {
+                title: "PE-CYBER".into(),
+                origin: Origin::Local,
+                saved: None,
+                secret: None,
+                approved_host_key_fp: None,
+                target: Some(target_id),
+                dims: TerminalDimensions { cols: 80, rows: 24 },
+            },
+            task: background::Task::spawn(move || {
+                Ok(connections::OpenedProvider(Some(Box::new(provider)), None))
+            })
+            .unwrap(),
+        });
+        poll_until_connections_finish(&mut app);
+        let preserved = app.sessions[0].full_scrollback_text();
+        assert!(preserved.contains("BGP Peer 10.21.10.1 Established"));
+        assert!(preserved.contains("Session reconnected (auto-retry #2)"));
+    }
+
+    #[test]
+    fn legacy_crypto_auto_fallback_persists_override_and_updates_session_spec() {
+        let mut app = test_app();
+        let _blockers = hold_connection_workers(&mut app);
+        let saved = saved_ssh(&app.db, "OLD-CISCO", None);
+        app.refresh_devices();
+
+        let (mut sess, _) = test_session(std::io::empty());
+        sess.saved_id = Some(saved.id.clone());
+        sess.origin = Origin::Ssh(app.ssh_spec_for_saved(&saved));
+        sess.exited = true;
+        app.sessions.push(sess);
+
+        app.enable_legacy_crypto_and_retry(0);
+        let Origin::Ssh(ref updated_spec) = app.sessions[0].origin else {
+            panic!("expected SSH origin");
+        };
+        assert!(updated_spec.legacy_crypto);
+        let reloaded = app.db.get_session(&saved.id).unwrap();
+        assert_eq!(
+            reloaded
+                .settings_override
+                .as_ref()
+                .and_then(|o| o.get("legacyCrypto"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn crash_recovery_snapshot_saves_and_restores_layout_without_secrets() {
+        let mut app = test_app();
+        let _blockers = hold_connection_workers(&mut app);
+        let d1 = saved_ssh(&app.db, "PE-01", None);
+        let d2 = saved_ssh(&app.db, "PE-02", None);
+        app.refresh_devices();
+
+        let (mut s1, _) = test_session(std::io::empty());
+        s1.saved_id = Some(d1.id.clone());
+        s1.title = "PE-01".into();
+        let (mut s2, _) = test_session(std::io::empty());
+        s2.saved_id = Some(d2.id.clone());
+        s2.title = "PE-02".into();
+        app.sessions.push(s1);
+        app.sessions.push(s2);
+        app.split = true;
+        app.split_dir = SplitDirection::Horizontal;
+        app.split_ratio = 0.62;
+        app.sync_crash_recovery_snapshot();
+
+        let loaded = app
+            .db
+            .load_named_setting::<session_stability::CrashRecoverySnapshot>(
+                session_stability::CRASH_RECOVERY_SETTING_KEY,
+            )
+            .unwrap()
+            .expect("snapshot saved");
+        assert_eq!(loaded.tabs.len(), 2);
+        assert_eq!(loaded.layout, "split_h");
+
+        app.sessions.clear();
+        app.split = false;
+        app.queued_connections.clear();
+        app.recoverable_snapshot = Some(loaded);
+        app.restore_crash_recovery_snapshot();
+        assert_eq!(app.sessions.len(), 2);
+        assert!(app.split);
+        assert_eq!(app.split_dir, SplitDirection::Horizontal);
     }
 }

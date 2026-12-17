@@ -18,9 +18,11 @@ use russh::client;
 use russh::keys::ssh_key::{HashAlg, PublicKey};
 use russh::keys::{check_known_hosts_path, Error as KeyError};
 
+use crate::domain::SshSpec;
 use crate::error::{AppError, AppResult};
 use crate::security::{
-    validate_host, validate_identity_file, validate_port, validate_proxy_jump, validate_username,
+    build_ssh_argv, validate_host, validate_identity_file, validate_port, validate_proxy_jump,
+    validate_username,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -370,9 +372,190 @@ pub fn looks_like_host_key_failure(text: &str) -> bool {
     let lower = text.to_lowercase();
     lower.contains("host key verification failed")
         || lower.contains("remote host identification has changed")
-        || lower.contains("is not in") && lower.contains("known_hosts")
+        || (lower.contains("is not in") && lower.contains("known_hosts"))
         || lower.contains("authenticity of host")
         || lower.contains("are you sure you want to continue connecting")
+        || lower.contains("offending ") && lower.contains("known_hosts")
+}
+
+/// Extract `(algorithm, "SHA256:...")` from an OpenSSH host-authenticity prompt.
+pub fn parse_openssh_prompt_fingerprint(text: &str) -> Option<(String, String)> {
+    for line in text.lines() {
+        if let Some(pos) = line.find("SHA256:") {
+            let tail = &line[pos..];
+            let fp_end = tail
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, ':' | '+' | '/' | '=')))
+                .unwrap_or(tail.len());
+            let candidate = tail[..fp_end].trim_end_matches('.');
+            if let Some(valid) = crate::askpass::validate_sha256_fingerprint(candidate) {
+                let alg = line
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("SSH")
+                    .to_uppercase();
+                return Some((alg, valid.to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// Extract 1-based line numbers from OpenSSH messages like
+/// `Offending ED25519 key in /home/user/.ssh/known_hosts:42`.
+pub fn parse_offending_known_hosts_lines(text: &str) -> Vec<usize> {
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if let Some(pos) = line.find("known_hosts:") {
+            let after = &line[pos + "known_hosts:".len()..];
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<usize>() {
+                if n > 0 && !lines.contains(&n) {
+                    lines.push(n);
+                }
+            }
+        }
+    }
+    lines
+}
+
+/// Probe a host's SSH key for `spec`, using fast native `russh` for direct hosts
+/// and falling back to OpenSSH (`build_ssh_argv` + capture-only `SSH_ASKPASS`)
+/// when `ProxyJump` is configured or when a legacy router uses older KEX/host-key
+/// algorithms supported only by system OpenSSH.
+pub fn probe_host_key_for_spec(
+    spec: &SshSpec,
+    known_hosts_path: &Path,
+    timeout: Duration,
+) -> AppResult<ProbedHostKey> {
+    let has_jump = spec
+        .proxy_jump
+        .as_deref()
+        .is_some_and(|j| !j.trim().is_empty());
+    if !has_jump {
+        if let Ok(probed) = probe_host_key(&spec.host, spec.port, known_hosts_path, timeout) {
+            return Ok(probed);
+        }
+    }
+    probe_host_key_via_openssh(spec, known_hosts_path, timeout)
+}
+
+fn probe_host_key_via_openssh(
+    spec: &SshSpec,
+    known_hosts_path: &Path,
+    timeout: Duration,
+) -> AppResult<ProbedHostKey> {
+    let mut probe_spec = spec.clone();
+    probe_spec.connect_timeout = Some(timeout.as_secs().clamp(3, 20) as u16);
+    let mut argv = build_ssh_argv(&probe_spec)?;
+    if let Some(flag) = argv.get_mut(1) {
+        if flag == "-tt" {
+            *flag = "-T".to_string();
+        }
+    }
+    let ask_dir = crate::askpass::create_askpass_with_approval(None, None)?;
+    #[cfg(unix)]
+    let script = ask_dir.join("askpass.sh");
+    #[cfg(not(unix))]
+    let script = ask_dir.join("askpass.cmd");
+
+    let mut cmd = std::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .env("SSH_ASKPASS", script)
+        .env("SSH_ASKPASS_REQUIRE", "force");
+    #[cfg(unix)]
+    cmd.env(
+        "DISPLAY",
+        std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into()),
+    );
+
+    let mut child = cmd.spawn().map_err(AppError::Io)?;
+    let started = std::time::Instant::now();
+    loop {
+        if child.try_wait().map_err(AppError::Io)?.is_some() {
+            break;
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&ask_dir);
+            return Err(AppError::Validation(format!(
+                "Timed out probing SSH host key for {}:{}",
+                spec.host, spec.port
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(35));
+    }
+    let output = child.wait_with_output().map_err(AppError::Io)?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let captured = crate::askpass::read_captured_hostkey_prompt(&ask_dir);
+    let _ = fs::remove_dir_all(&ask_dir);
+
+    if let Some(prompt_text) = captured {
+        if let Some((alg, fp)) = parse_openssh_prompt_fingerprint(&prompt_text) {
+            return Ok(ProbedHostKey {
+                host: spec.host.clone(),
+                port: spec.port,
+                algorithm: alg,
+                fingerprint_sha256: fp,
+                public_key_openssh: String::new(),
+                status: TrustStatus::Unknown,
+            });
+        }
+    }
+
+    if stderr
+        .to_lowercase()
+        .contains("remote host identification has changed")
+    {
+        let mut conflicts = parse_offending_known_hosts_lines(&stderr);
+        if conflicts.is_empty() && known_hosts_path.exists() {
+            let existing = fs::read_to_string(known_hosts_path).unwrap_or_default();
+            conflicts = existing
+                .lines()
+                .enumerate()
+                .filter_map(|(i, l)| {
+                    let first = l.split_whitespace().next()?;
+                    host_pattern_matches(first, &spec.host, spec.port).then_some(i + 1)
+                })
+                .collect();
+        }
+        let fp = parse_openssh_prompt_fingerprint(&stderr)
+            .map(|(_, f)| f)
+            .unwrap_or_else(|| "(remove conflicting key first to inspect new key)".into());
+        return Ok(ProbedHostKey {
+            host: spec.host.clone(),
+            port: spec.port,
+            algorithm: "SSH".into(),
+            fingerprint_sha256: fp,
+            public_key_openssh: String::new(),
+            status: TrustStatus::Changed {
+                conflicting_lines: conflicts,
+            },
+        });
+    }
+
+    // If OpenSSH reached password/auth failure without a host-key complaint, the host key IS trusted!
+    let lower_err = stderr.to_lowercase();
+    if lower_err.contains("permission denied") || output.status.success() {
+        return Ok(ProbedHostKey {
+            host: spec.host.clone(),
+            port: spec.port,
+            algorithm: "SSH".into(),
+            fingerprint_sha256: "Matched ~/.ssh/known_hosts".into(),
+            public_key_openssh: String::new(),
+            status: TrustStatus::Trusted,
+        });
+    }
+
+    Err(AppError::Validation(format!(
+        "Could not probe SSH host key from {}:{}: {}",
+        spec.host,
+        spec.port,
+        stderr.lines().last().unwrap_or("connection failed").trim()
+    )))
 }
 
 /// Parse OpenSSH `~/.ssh/config` content into validated `SshConfigEntry` items.

@@ -20,6 +20,16 @@ pub fn spawn_openssh(
     spec: &SshSpec,
     dims: TerminalDimensions,
 ) -> AppResult<Box<dyn ConnectionProvider>> {
+    spawn_openssh_with_approval(spec, dims, None)
+}
+
+/// Spawn an OpenSSH client with an optional one-shot user-approved `SHA256:...`
+/// host-key fingerprint (verified cryptographically by OpenSSH on prompt).
+pub fn spawn_openssh_with_approval(
+    spec: &SshSpec,
+    dims: TerminalDimensions,
+    approved_fingerprint: Option<&str>,
+) -> AppResult<Box<dyn ConnectionProvider>> {
     let argv = build_ssh_argv(spec)?;
     let mut cmd = CommandBuilder::new(&argv[0]);
     for arg in &argv[1..] {
@@ -35,13 +45,13 @@ pub fn spawn_openssh(
         cmd.cwd(home);
     }
 
-    // Optional automatic login password from the credential inventory. The
-    // password is written to a 0600 file inside a 0700 temp dir and supplied to
-    // OpenSSH through the standard `SSH_ASKPASS` mechanism — never on the
-    // command line or in an environment value.
+    // Optional automatic login password from the credential inventory (and/or
+    // one-shot user-approved SHA256 host-key fingerprint when password auth is active).
+    let has_password = spec.password.as_deref().is_some_and(|p| !p.is_empty());
+    let valid_fp = approved_fingerprint.and_then(crate::askpass::validate_sha256_fingerprint);
     let mut askpass_dir: Option<PathBuf> = None;
-    if let Some(password) = spec.password.as_deref().filter(|p| !p.is_empty()) {
-        let dir = crate::askpass::create_askpass(password)?;
+    if has_password {
+        let dir = crate::askpass::create_askpass_with_approval(spec.password.as_deref(), valid_fp)?;
         #[cfg(unix)]
         let script = dir.join("askpass.sh");
         #[cfg(not(unix))]

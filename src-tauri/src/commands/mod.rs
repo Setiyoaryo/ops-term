@@ -540,6 +540,12 @@ fn spec_from_saved(saved: &SavedSession, settings: &AppSettings) -> SshSpec {
                 .map(str::to_string)
                 .unwrap_or_else(|| settings.ssh.engine.clone()),
         ),
+        legacy_crypto: saved
+            .settings_override
+            .as_ref()
+            .and_then(|o| o.get("legacyCrypto"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         password: None,
     }
 }

@@ -7,7 +7,7 @@ use crate::ui_kit::{
     muted, ok, panel, pill, primary_button, section_header, text_c, tint, warn, CompactButton,
 };
 use eframe::egui::{self, Align, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
-use opsterm_core::domain::SavedSession;
+use opsterm_core::domain::{SavedSession, SshSpec};
 use opsterm_core::host_trust::{self, KnownHostEntry, ProbedHostKey, SshConfigEntry, TrustStatus};
 use std::time::Duration;
 
@@ -46,12 +46,16 @@ pub fn append_bastion_hop(existing: &str, hop: &str) -> String {
 }
 
 pub enum TrustModalAction {
-    TrustedAndRetry { reconnect_session_id: Option<u64> },
+    TrustedAndRetry {
+        reconnect_session_id: Option<u64>,
+        approved_fingerprint: Option<String>,
+    },
 }
 
 pub struct HostKeyPromptState {
     pub host: String,
     pub port: u16,
+    pub spec: Option<SshSpec>,
     pub reconnect_session_id: Option<u64>,
     pub probing: Option<Task<Result<ProbedHostKey, String>>>,
     pub probed: Option<ProbedHostKey>,
@@ -70,6 +74,28 @@ impl HostKeyPromptState {
         Self {
             host,
             port,
+            spec: None,
+            reconnect_session_id,
+            probing,
+            probed: None,
+            error: None,
+        }
+    }
+
+    pub fn start_for_spec(spec: SshSpec, reconnect_session_id: Option<u64>) -> Self {
+        let host = spec.host.clone();
+        let port = spec.port;
+        let spec_clone = spec.clone();
+        let kh_path = host_trust::default_known_hosts_path();
+        let probing = Task::spawn(move || {
+            host_trust::probe_host_key_for_spec(&spec_clone, &kh_path, Duration::from_secs(10))
+                .map_err(|e| e.to_string())
+        })
+        .ok();
+        Self {
+            host,
+            port,
+            spec: Some(spec),
             reconnect_session_id,
             probing,
             probed: None,
@@ -131,12 +157,13 @@ pub fn show_host_key_modal(
 ) -> Option<TrustModalAction> {
     let mut state = slot.take()?;
     state.poll(ctx);
-    let mut keep_open = true;
+    let mut keep_open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
     let mut action = None;
 
     egui::Window::new("SSH Host-Key Verification")
         .collapsible(false)
         .resizable(false)
+        .constrain_to(ctx.content_rect())
         .default_width(500.0)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
@@ -273,9 +300,12 @@ pub fn show_host_key_modal(
                                 }
                             }
                             TrustStatus::Trusted => {
-                                if reconnect_id.is_some() && ui.add(primary_button("Reconnect")).clicked() {
+                                if reconnect_id.is_some()
+                                    && ui.add(primary_button("Reconnect")).clicked()
+                                {
                                     action = Some(TrustModalAction::TrustedAndRetry {
                                         reconnect_session_id: reconnect_id,
+                                        approved_fingerprint: None,
                                     });
                                     keep_open = false;
                                 }
@@ -285,21 +315,36 @@ pub fn show_host_key_modal(
                 },
             );
             if reprobe {
-                state = HostKeyPromptState::start(state.host.clone(), state.port, reconnect_id);
+                state = match state.spec.clone() {
+                    Some(sp) => HostKeyPromptState::start_for_spec(sp, reconnect_id),
+                    None => HostKeyPromptState::start(state.host.clone(), state.port, reconnect_id),
+                };
             }
 
             if let Some((probed, replace_lines)) = trust_now {
                 let kh = host_trust::default_known_hosts_path();
-                match host_trust::trust_host_key(
-                    &kh,
-                    &probed.host,
-                    probed.port,
-                    &probed.public_key_openssh,
-                    &replace_lines,
-                ) {
+                let write_res = if !probed.public_key_openssh.trim().is_empty() {
+                    host_trust::trust_host_key(
+                        &kh,
+                        &probed.host,
+                        probed.port,
+                        &probed.public_key_openssh,
+                        &replace_lines,
+                    )
+                } else if !replace_lines.is_empty() {
+                    host_trust::remove_known_host_lines(&kh, &replace_lines).map(|_| ())
+                } else {
+                    Ok(())
+                };
+                match write_res {
                     Ok(()) => {
+                        let approved_fp = opsterm_core::askpass::validate_sha256_fingerprint(
+                            &probed.fingerprint_sha256,
+                        )
+                        .map(str::to_string);
                         action = Some(TrustModalAction::TrustedAndRetry {
                             reconnect_session_id: state.reconnect_session_id,
+                            approved_fingerprint: approved_fp,
                         });
                         keep_open = false;
                     }

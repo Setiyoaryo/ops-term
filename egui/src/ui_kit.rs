@@ -5,7 +5,7 @@
 //! every panel, toolbar, and dialog shares one visual language.
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontId, Layout, Margin, RichText, Stroke, Vec2,
+    self, Align, Color32, CornerRadius, FontId, Layout, Margin, Pos2, Rect, RichText, Stroke, Vec2,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, OnceLock};
@@ -663,6 +663,244 @@ pub fn human_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+/// Vector icons for the collapsed left Activity Rail — 100% font-independent,
+/// uniform 1.4px stroke weight across Linux, macOS, and Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RailIcon {
+    SidebarExpand,
+    Connect,
+    CommandPalette,
+    Sessions,
+    Grid,
+    Diff,
+    BatchAudit,
+    Toolbox,
+    Sftp,
+    Tunnels,
+    Logs,
+    Settings,
+}
+
+pub fn paint_rail_icon(painter: &egui::Painter, c: Pos2, icon: RailIcon, color: Color32) {
+    let st = Stroke::new(1.4, color);
+    match icon {
+        RailIcon::SidebarExpand => {
+            let r = Rect::from_center_size(c, Vec2::new(13.0, 10.5));
+            painter.rect_stroke(r, 2.0, st, egui::StrokeKind::Inside);
+            painter.vline(r.left() + 4.2, r.y_range(), st);
+            let cx = r.left() + 7.2;
+            painter.line_segment([Pos2::new(cx, c.y - 2.2), Pos2::new(cx + 2.3, c.y)], st);
+            painter.line_segment([Pos2::new(cx + 2.3, c.y), Pos2::new(cx, c.y + 2.2)], st);
+        }
+        RailIcon::Connect => {
+            painter.line_segment([Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 5.0, c.y)], st);
+            painter.line_segment([Pos2::new(c.x, c.y - 5.0), Pos2::new(c.x, c.y + 5.0)], st);
+        }
+        RailIcon::CommandPalette => {
+            let r = Rect::from_center_size(c, Vec2::new(13.0, 10.5));
+            painter.rect_stroke(r, 2.0, st, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [Pos2::new(c.x - 3.6, c.y - 2.2), Pos2::new(c.x - 1.0, c.y)],
+                st,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - 1.0, c.y), Pos2::new(c.x - 3.6, c.y + 2.2)],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + 0.6, c.y + 2.2),
+                    Pos2::new(c.x + 3.8, c.y + 2.2),
+                ],
+                st,
+            );
+        }
+        RailIcon::Sessions => {
+            let back = Rect::from_center_size(c + Vec2::new(1.6, -1.4), Vec2::new(10.0, 8.0));
+            let front = Rect::from_center_size(c + Vec2::new(-1.4, 1.4), Vec2::new(10.0, 8.0));
+            painter.rect_stroke(back, 1.5, st, egui::StrokeKind::Inside);
+            painter.rect_filled(front, 1.5, panel());
+            painter.rect_stroke(front, 1.5, st, egui::StrokeKind::Inside);
+        }
+        RailIcon::Grid => {
+            for (dx, dy) in [(-3.2, -3.2), (3.2, -3.2), (-3.2, 3.2), (3.2, 3.2)] {
+                let cell = Rect::from_center_size(c + Vec2::new(dx, dy), Vec2::new(4.8, 4.8));
+                painter.rect_stroke(cell, 1.0, st, egui::StrokeKind::Inside);
+            }
+        }
+        RailIcon::Diff => {
+            let r = Rect::from_center_size(c, Vec2::new(13.0, 10.5));
+            painter.rect_stroke(r, 2.0, st, egui::StrokeKind::Inside);
+            painter.vline(c.x, r.y_range(), st);
+            painter.line_segment([Pos2::new(c.x - 4.4, c.y), Pos2::new(c.x - 1.8, c.y)], st);
+            painter.line_segment([Pos2::new(c.x + 1.8, c.y), Pos2::new(c.x + 4.4, c.y)], st);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + 3.1, c.y - 1.3),
+                    Pos2::new(c.x + 3.1, c.y + 1.3),
+                ],
+                st,
+            );
+        }
+        RailIcon::BatchAudit => {
+            for dy in [-3.6f32, 0.0, 3.6] {
+                let bar = Rect::from_center_size(c + Vec2::new(0.0, dy), Vec2::new(12.6, 2.8));
+                painter.rect_stroke(bar, 1.0, st, egui::StrokeKind::Inside);
+                painter.circle_filled(Pos2::new(bar.left() + 1.8, bar.center().y), 0.8, color);
+            }
+        }
+        RailIcon::Toolbox => {
+            let top = Pos2::new(c.x, c.y - 4.4);
+            let left = Pos2::new(c.x - 4.6, c.y + 3.6);
+            let right = Pos2::new(c.x + 4.6, c.y + 3.6);
+            painter.line_segment([top, left], st);
+            painter.line_segment([top, right], st);
+            painter.line_segment([left, right], st);
+            for p in [top, left, right] {
+                painter.circle_filled(p, 1.8, color);
+            }
+        }
+        RailIcon::Sftp => {
+            let body = Rect::from_min_max(
+                Pos2::new(c.x - 6.2, c.y - 2.6),
+                Pos2::new(c.x + 6.2, c.y + 4.8),
+            );
+            let tab = Rect::from_min_max(
+                Pos2::new(c.x - 6.2, c.y - 4.8),
+                Pos2::new(c.x - 1.0, c.y - 2.2),
+            );
+            painter.rect_stroke(tab, 1.0, st, egui::StrokeKind::Inside);
+            painter.rect_filled(body, 1.5, panel());
+            painter.rect_stroke(body, 1.5, st, egui::StrokeKind::Inside);
+        }
+        RailIcon::Tunnels => {
+            let y1 = c.y - 2.4;
+            let y2 = c.y + 2.4;
+            painter.line_segment([Pos2::new(c.x - 5.2, y1), Pos2::new(c.x + 5.0, y1)], st);
+            painter.line_segment(
+                [Pos2::new(c.x + 2.6, y1 - 2.0), Pos2::new(c.x + 5.0, y1)],
+                st,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + 2.6, y1 + 2.0), Pos2::new(c.x + 5.0, y1)],
+                st,
+            );
+            painter.line_segment([Pos2::new(c.x + 5.2, y2), Pos2::new(c.x - 5.0, y2)], st);
+            painter.line_segment(
+                [Pos2::new(c.x - 2.6, y2 - 2.0), Pos2::new(c.x - 5.0, y2)],
+                st,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - 2.6, y2 + 2.0), Pos2::new(c.x - 5.0, y2)],
+                st,
+            );
+        }
+        RailIcon::Logs => {
+            for (dy, w) in [(-3.6f32, 8.4f32), (0.0, 8.4), (3.6, 5.6)] {
+                painter.circle_filled(Pos2::new(c.x - 5.0, c.y + dy), 1.0, color);
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x - 2.6, c.y + dy),
+                        Pos2::new(c.x - 2.6 + w, c.y + dy),
+                    ],
+                    st,
+                );
+            }
+        }
+        RailIcon::Settings => {
+            for (dy, kx) in [(-3.8f32, -2.0f32), (0.0, 2.4), (3.8, -0.8)] {
+                let y = c.y + dy;
+                painter.line_segment([Pos2::new(c.x - 5.5, y), Pos2::new(c.x + 5.5, y)], st);
+                painter.circle_filled(Pos2::new(c.x + kx, y), 1.9, panel());
+                painter.circle_stroke(Pos2::new(c.x + kx, y), 1.9, st);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabVisualState {
+    Alert,
+    Opening,
+    Exited,
+    Recording,
+    Unread,
+    Live,
+}
+
+/// Vector status indicator inside each session tab — eliminates oversized
+/// fallback font glyphs (`○` / `⏺`) and keeps baseline alignment exact.
+pub fn paint_tab_status_dot(
+    painter: &egui::Painter,
+    c: Pos2,
+    state: TabVisualState,
+    anim_secs: f64,
+) {
+    match state {
+        TabVisualState::Alert => {
+            painter.circle_filled(c, 4.6, tint(danger(), 60));
+            painter.circle_filled(c, 2.9, danger());
+        }
+        TabVisualState::Opening => {
+            let angle = (anim_secs * 5.5) as f32;
+            let r = 3.2f32;
+            let mut pts = Vec::with_capacity(9);
+            for step in 0..=8 {
+                let a = angle + (step as f32 / 8.0) * std::f32::consts::PI * 1.35;
+                pts.push(Pos2::new(c.x + a.cos() * r, c.y + a.sin() * r));
+            }
+            painter.add(egui::Shape::line(pts, Stroke::new(1.4, accent())));
+        }
+        TabVisualState::Exited => {
+            painter.circle_stroke(c, 2.9, Stroke::new(1.3, muted()));
+        }
+        TabVisualState::Recording => {
+            painter.circle_stroke(c, 3.8, Stroke::new(1.0, tint(ok(), 130)));
+            painter.circle_filled(c, 2.2, ok());
+        }
+        TabVisualState::Unread => {
+            painter.circle_filled(c, 3.1, accent());
+        }
+        TabVisualState::Live => {
+            painter.circle_filled(c, 2.6, ok());
+        }
+    }
+}
+
+/// Translate raw socket / SSH error strings into a concise NOC diagnosis headline
+/// plus a cleaned technical detail line.
+pub fn humanize_connection_error(raw: &str) -> (&'static str, String) {
+    let lower = raw.to_lowercase();
+    let headline = if lower.contains("network is unreachable") || lower.contains("no route to host")
+    {
+        "Network or route unreachable — check VPN, gateway, or device reachability"
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "Connection timed out — target host did not respond (firewall, ACL, or down)"
+    } else if lower.contains("connection refused") {
+        "Connection refused — target IP is reachable, but the service port is closed"
+    } else if lower.contains("host key") || lower.contains("known_hosts") {
+        "SSH host-key verification failed — server fingerprint is untrusted or changed"
+    } else if lower.contains("authentication")
+        || lower.contains("permission denied")
+        || lower.contains("auth")
+    {
+        "Authentication failed — verify username, credential vault password, or SSH key"
+    } else if lower.contains("name or service not known")
+        || lower.contains("nodename nor servname")
+        || lower.contains("failed to lookup")
+    {
+        "DNS resolution failed — hostname could not be resolved"
+    } else {
+        "Could not establish remote session"
+    };
+    let detail = raw
+        .trim()
+        .strip_prefix("io error: ")
+        .unwrap_or(raw.trim())
+        .to_string();
+    (headline, detail)
 }
 
 #[cfg(test)]

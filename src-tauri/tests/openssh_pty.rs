@@ -85,6 +85,7 @@ fn ssh_command_roundtrip() {
         certificate_file: None,
         pkcs11_provider: None,
         engine: None,
+        legacy_crypto: false,
         password: None,
     };
     let dims = TerminalDimensions { cols: 80, rows: 24 };

@@ -92,6 +92,7 @@ fn spec_from_saved(saved: &SavedSession) -> SshSpec {
         certificate_file: None,
         pkcs11_provider: None,
         engine: Some("openssh".into()),
+        legacy_crypto: false,
         password: None,
     }
 }
@@ -479,6 +480,7 @@ fn build_ui(app: &libadwaita::Application) {
                 certificate_file: None,
                 pkcs11_provider: None,
                 engine: Some("openssh".into()),
+                legacy_crypto: false,
                 password: None,
             };
             match security::build_ssh_argv(&spec) {

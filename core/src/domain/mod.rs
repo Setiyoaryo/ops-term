@@ -108,6 +108,10 @@ pub struct SshSpec {
     /// SSH engine: `openssh` (default) or `native` (experimental russh).
     #[serde(default)]
     pub engine: Option<String>,
+    /// Opt-in legacy router SSH algorithms (`ssh-rsa`, SHA-1 KEX, CBC ciphers)
+    /// for older network gear. Never weakens host-key verification.
+    #[serde(default)]
+    pub legacy_crypto: bool,
     /// Login password resolved from the credential inventory. Memory-only:
     /// never serialized across IPC and never persisted.
     #[serde(skip)]

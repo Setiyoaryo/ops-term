@@ -255,6 +255,35 @@ pub fn ssh_destination(spec: &SshSpec) -> AppResult<String> {
     }
 }
 
+/// Append opt-in legacy router SSH algorithms (Cisco IOS, Huawei VRP, older
+/// Junos / RouterOS / OLT firmware) without ever weakening `StrictHostKeyChecking`.
+pub fn push_legacy_crypto_args(args: &mut Vec<String>) {
+    for opt in [
+        "KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1,diffie-hellman-group1-sha1",
+        "HostKeyAlgorithms=+ssh-rsa,ssh-dss",
+        "PubkeyAcceptedAlgorithms=+ssh-rsa",
+        "Ciphers=+aes128-cbc,aes192-cbc,aes256-cbc,3des-cbc",
+    ] {
+        args.push("-o".to_string());
+        args.push(opt.to_string());
+    }
+}
+
+/// Detect OpenSSH / SSH handshake failures caused by legacy router KEX,
+/// host-key algorithm (`ssh-rsa`), or CBC cipher negotiation rejection.
+pub fn looks_like_legacy_crypto_mismatch(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("no matching key exchange method")
+        || lower.contains("no matching host key type")
+        || lower.contains("no matching cipher found")
+        || lower.contains("no matching mac found")
+        || (lower.contains("unable to negotiate with")
+            && (lower.contains("their offer:")
+                || lower.contains("key exchange")
+                || lower.contains("host key")
+                || lower.contains("cipher")))
+}
+
 fn push_common_transfer_args(args: &mut Vec<String>, spec: &SshSpec) -> AppResult<()> {
     // sftp/scp use an uppercase `-P` for the port (unlike ssh's `-p`).
     if spec.port != 22 {
@@ -268,6 +297,9 @@ fn push_common_transfer_args(args: &mut Vec<String>, spec: &SshSpec) -> AppResul
     if let Some(jump) = &spec.proxy_jump {
         args.push("-J".to_string());
         args.push(validate_proxy_jump(jump)?);
+    }
+    if spec.legacy_crypto {
+        push_legacy_crypto_args(args);
     }
     Ok(())
 }
@@ -426,7 +458,12 @@ pub fn build_ssh_argv(spec: &SshSpec) -> AppResult<Vec<String>> {
         if interval > 0 {
             args.push("-o".to_string());
             args.push(format!("ServerAliveInterval={interval}"));
+            args.push("-o".to_string());
+            args.push("ServerAliveCountMax=3".to_string());
         }
+    }
+    if spec.legacy_crypto {
+        push_legacy_crypto_args(&mut args);
     }
 
     // Destination is always the final argument and is guaranteed not to start
@@ -491,6 +528,7 @@ mod tests {
             certificate_file: None,
             pkcs11_provider: None,
             engine: None,
+            legacy_crypto: false,
             password: None,
         }
     }
@@ -611,5 +649,30 @@ mod tests {
         let mut s = spec("router.example.net");
         s.certificate_file = Some("relative/cert.pub".into());
         assert!(build_ssh_argv(&s).is_err());
+    }
+
+    #[test]
+    fn legacy_crypto_adds_kex_and_ciphers_without_weakening_host_key_check() {
+        let mut s = spec("old-router.example.net");
+        s.legacy_crypto = true;
+        s.server_alive_interval = Some(30);
+        let argv = build_ssh_argv(&s).unwrap();
+        let joined = argv.join(" ");
+        assert!(joined.contains("KexAlgorithms=+diffie-hellman-group14-sha1"));
+        assert!(joined.contains("HostKeyAlgorithms=+ssh-rsa"));
+        assert!(joined.contains("Ciphers=+aes128-cbc"));
+        assert!(joined.contains("ServerAliveCountMax=3"));
+        assert!(!joined.contains("StrictHostKeyChecking=no"));
+        assert!(!joined.contains("UserKnownHostsFile=/dev/null"));
+
+        assert!(looks_like_legacy_crypto_mismatch(
+            "Unable to negotiate with 10.24.10.1 port 22: no matching key exchange method found. Their offer: diffie-hellman-group14-sha1"
+        ));
+        assert!(looks_like_legacy_crypto_mismatch(
+            "Unable to negotiate with 10.24.10.2: no matching host key type found. Their offer: ssh-rsa"
+        ));
+        assert!(!looks_like_legacy_crypto_mismatch(
+            "Permission denied (publickey,password)."
+        ));
     }
 }

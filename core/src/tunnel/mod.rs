@@ -7,14 +7,19 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
+use crate::host_trust;
 use crate::security;
+
+const TUNNEL_BACKOFF_SECS: &[u64] = &[2, 4, 8, 15, 30];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +42,16 @@ pub struct TunnelSpec {
     pub identity_file: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
+    #[serde(default)]
+    pub proxy_jump: Option<String>,
+    #[serde(default)]
+    pub legacy_crypto: bool,
+    #[serde(default = "default_true")]
+    pub auto_reconnect: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_bind() -> String {
@@ -54,6 +69,10 @@ pub struct TunnelView {
     pub ssh_host: String,
     pub label: Option<String>,
     pub running: bool,
+    pub port_listening: bool,
+    pub auto_reconnect: bool,
+    pub restarts: u32,
+    pub next_retry_secs: Option<u64>,
     pub error: Option<String>,
 }
 
@@ -61,6 +80,68 @@ struct Instance {
     spec: TunnelSpec,
     child: Child,
     stderr: Arc<Mutex<String>>,
+    started_at: Instant,
+    restarts: u32,
+    backoff_attempt: usize,
+    next_retry_at: Option<Instant>,
+    last_probe_at: Option<Instant>,
+    port_listening: bool,
+}
+
+fn spawn_tunnel_child(spec: &TunnelSpec) -> AppResult<(Child, Arc<Mutex<String>>)> {
+    let argv = build_tunnel_argv(spec)?;
+    let mut child = Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(AppError::Io)?;
+
+    let stderr = Arc::new(Mutex::new(String::new()));
+    if let Some(mut err) = child.stderr.take() {
+        let sink = stderr.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            loop {
+                match err.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut guard = sink.lock();
+                        guard.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        crate::text::keep_tail(&mut guard, 4096);
+                    }
+                }
+            }
+        });
+    }
+    Ok((child, stderr))
+}
+
+fn probe_local_port(bind_address: &str, port: u16) -> bool {
+    let host = match bind_address.trim() {
+        "" | "0.0.0.0" | "*" => "127.0.0.1",
+        "::" | "[::]" => "::1",
+        other => other.trim_start_matches('[').trim_end_matches(']'),
+    };
+    let addr_str = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let Ok(addr) = addr_str.parse::<SocketAddr>() else {
+        return false;
+    };
+    TcpStream::connect_timeout(&addr, Duration::from_millis(45)).is_ok()
+}
+
+fn is_permanent_tunnel_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    host_trust::looks_like_host_key_failure(stderr)
+        || security::looks_like_legacy_crypto_mismatch(stderr)
+        || lower.contains("permission denied")
+        || lower.contains("address already in use")
+        || lower.contains("cannot assign requested address")
 }
 
 pub struct TunnelManager {
@@ -75,34 +156,7 @@ impl TunnelManager {
     }
 
     pub fn start(&self, spec: TunnelSpec) -> AppResult<String> {
-        let argv = build_tunnel_argv(&spec)?;
-        let mut child = Command::new(&argv[0])
-            .args(&argv[1..])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(AppError::Io)?;
-
-        let stderr = Arc::new(Mutex::new(String::new()));
-        if let Some(mut err) = child.stderr.take() {
-            let sink = stderr.clone();
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 1024];
-                loop {
-                    match err.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let mut guard = sink.lock();
-                            guard.push_str(&String::from_utf8_lossy(&buf[..n]));
-                            // Keep only the tail so the message stays bounded.
-                            crate::text::keep_tail(&mut guard, 4096);
-                        }
-                    }
-                }
-            });
-        }
-
+        let (child, stderr) = spawn_tunnel_child(&spec)?;
         let id = uuid::Uuid::new_v4().to_string();
         self.tunnels.lock().insert(
             id.clone(),
@@ -110,17 +164,111 @@ impl TunnelManager {
                 spec,
                 child,
                 stderr,
+                started_at: Instant::now(),
+                restarts: 0,
+                backoff_attempt: 0,
+                next_retry_at: None,
+                last_probe_at: None,
+                port_listening: false,
             },
         );
         Ok(id)
     }
 
+    /// Supervise active tunnels: probe local listening sockets every 3s and
+    /// automatically restart dropped `auto_reconnect` tunnels with backoff.
+    pub fn tick(&self) {
+        let now = Instant::now();
+        let mut guard = self.tunnels.lock();
+        for inst in guard.values_mut() {
+            let running = matches!(inst.child.try_wait(), Ok(None));
+            if running {
+                inst.next_retry_at = None;
+                if now.saturating_duration_since(inst.started_at) >= Duration::from_secs(12) {
+                    inst.backoff_attempt = 0;
+                }
+                let should_probe = matches!(inst.spec.kind.as_str(), "local" | "dynamic")
+                    && inst
+                        .last_probe_at
+                        .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(3));
+                if should_probe {
+                    inst.port_listening =
+                        probe_local_port(&inst.spec.bind_address, inst.spec.bind_port);
+                    inst.last_probe_at = Some(now);
+                }
+                continue;
+            }
+            inst.port_listening = false;
+            if !inst.spec.auto_reconnect {
+                inst.next_retry_at = None;
+                continue;
+            }
+            let err_snapshot = inst.stderr.lock().clone();
+            if is_permanent_tunnel_error(&err_snapshot) {
+                inst.next_retry_at = None;
+                continue;
+            }
+            match inst.next_retry_at {
+                None => {
+                    let idx = inst.backoff_attempt.min(TUNNEL_BACKOFF_SECS.len() - 1);
+                    let wait = Duration::from_secs(TUNNEL_BACKOFF_SECS[idx]);
+                    inst.next_retry_at = Some(now + wait);
+                }
+                Some(due) if now >= due => {
+                    inst.backoff_attempt = inst.backoff_attempt.saturating_add(1);
+                    inst.next_retry_at = None;
+                    if let Ok((child, stderr)) = spawn_tunnel_child(&inst.spec) {
+                        inst.child = child;
+                        inst.stderr = stderr;
+                        inst.started_at = now;
+                        inst.restarts = inst.restarts.saturating_add(1);
+                        inst.last_probe_at = None;
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    pub fn set_auto_reconnect(&self, id: &str, enabled: bool) {
+        if let Some(inst) = self.tunnels.lock().get_mut(id) {
+            inst.spec.auto_reconnect = enabled;
+            if !enabled {
+                inst.next_retry_at = None;
+            }
+        }
+    }
+
+    pub fn restart_now(&self, id: &str) -> AppResult<()> {
+        let mut guard = self.tunnels.lock();
+        let Some(inst) = guard.get_mut(id) else {
+            return Ok(());
+        };
+        let _ = inst.child.kill();
+        let _ = inst.child.wait();
+        let (child, stderr) = spawn_tunnel_child(&inst.spec)?;
+        inst.child = child;
+        inst.stderr = stderr;
+        inst.started_at = Instant::now();
+        inst.restarts = inst.restarts.saturating_add(1);
+        inst.backoff_attempt = 0;
+        inst.next_retry_at = None;
+        inst.last_probe_at = None;
+        inst.port_listening = false;
+        Ok(())
+    }
+
     pub fn list(&self) -> Vec<TunnelView> {
+        self.tick();
+        let now = Instant::now();
         let mut guard = self.tunnels.lock();
         let mut views = Vec::new();
         for (id, inst) in guard.iter_mut() {
             let running = matches!(inst.child.try_wait(), Ok(None));
             let err = inst.stderr.lock().clone();
+            let next_retry_secs = inst
+                .next_retry_at
+                .map(|due| due.saturating_duration_since(now).as_secs().max(1));
             views.push(TunnelView {
                 id: id.clone(),
                 kind: inst.spec.kind.clone(),
@@ -133,6 +281,10 @@ impl TunnelManager {
                 ssh_host: inst.spec.ssh_host.clone(),
                 label: inst.spec.label.clone(),
                 running,
+                port_listening: running && inst.port_listening,
+                auto_reconnect: inst.spec.auto_reconnect,
+                restarts: inst.restarts,
+                next_retry_secs,
                 error: if err.trim().is_empty() {
                     None
                 } else {
@@ -199,7 +351,16 @@ pub fn build_tunnel_argv(spec: &TunnelSpec) -> AppResult<Vec<String>> {
         }
     };
 
-    let mut args = vec![ssh, "-N".to_string()];
+    let mut args = vec![
+        ssh,
+        "-N".to_string(),
+        "-o".to_string(),
+        "ExitOnForwardFailure=yes".to_string(),
+        "-o".to_string(),
+        "ServerAliveInterval=15".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=3".to_string(),
+    ];
     match spec.kind.as_str() {
         "local" => {
             args.push("-L".to_string());
@@ -228,6 +389,15 @@ pub fn build_tunnel_argv(spec: &TunnelSpec) -> AppResult<Vec<String>> {
         args.push("-i".to_string());
         args.push(security::validate_identity_file(identity)?);
     }
+    if let Some(jump) = &spec.proxy_jump {
+        if !jump.trim().is_empty() {
+            args.push("-J".to_string());
+            args.push(security::validate_proxy_jump(jump)?);
+        }
+    }
+    if spec.legacy_crypto {
+        security::push_legacy_crypto_args(&mut args);
+    }
     args.push(ssh_host);
     Ok(args)
 }
@@ -248,6 +418,9 @@ mod tests {
             ssh_user: Some("ops".into()),
             identity_file: None,
             label: None,
+            proxy_jump: None,
+            legacy_crypto: false,
+            auto_reconnect: true,
         }
     }
 
