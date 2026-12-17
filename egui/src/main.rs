@@ -9502,7 +9502,7 @@ impl App {
                                     let unread = self.sessions[i].unread_activity && !selected;
                                     let in_bcast = self.sessions[i].broadcast_selected;
                                     let status = if self.sessions[i].opening {
-                                        "◌"
+                                        "⟳"
                                     } else if self.sessions[i].exited {
                                         "○"
                                     } else if self.sessions[i].log_path.is_some() {
@@ -16288,14 +16288,18 @@ mod tests {
         assert_eq!(session.hover_word(5, 10), None, "empty row");
     }
 
-    /// Every non-ASCII symbol in UI code must exist in the bundled UI font,
-    /// otherwise it renders as an empty box ("tofu") on machines without extra
-    /// system fonts — exactly how the split-pane buttons looked.
+    /// Every non-ASCII symbol in UI code must exist in the fonts bundled with
+    /// the binary (egui's defaults, always appended as a fallback), otherwise it
+    /// renders as an empty box ("tofu") wherever no extra system font covers
+    /// it. System fonts are deliberately excluded so the result is identical on
+    /// every machine and CI runner.
     #[test]
     fn regression_ui_symbols_have_glyphs_in_the_bundled_font() {
         let ctx = egui::Context::default();
-        install_fonts(&ctx, None);
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        ctx.set_fonts(egui::FontDefinitions::default());
+        for _ in 0..2 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        }
         let sources = [
             ("main.rs", include_str!("main.rs")),
             ("device_list.rs", include_str!("device_list.rs")),
