@@ -319,6 +319,7 @@ pub fn apply_style(ctx: &egui::Context) {
     visuals.selection.stroke = Stroke::new(1.0, t.accent);
     visuals.hyperlink_color = t.accent;
     visuals.override_text_color = Some(t.text);
+    visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
 
     visuals.widgets.inactive.bg_fill = t.card;
     visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;

@@ -91,6 +91,7 @@ pub fn row(
     let row_h = metrics().device_row_h;
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if selected || response.hovered() {
         ui.painter()
             .rect_filled(rect, 4.0, if selected { card() } else { surface_hover() });
@@ -195,11 +196,13 @@ pub fn row(
             Pos2::new(rect.right() - 56.0, rect.top() + (row_h - 20.0) * 0.5),
             Vec2::new(18.0, 20.0),
         );
-        let fav_resp = ui.interact(
-            fav_rect,
-            ui.make_persistent_id(("dev-fav", &device.id)),
-            egui::Sense::click(),
-        );
+        let fav_resp = ui
+            .interact(
+                fav_rect,
+                ui.make_persistent_id(("dev-fav", &device.id)),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         ui.painter().text(
             fav_rect.center(),
             Align2::CENTER_CENTER,

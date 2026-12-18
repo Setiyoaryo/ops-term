@@ -2906,7 +2906,8 @@ impl App {
                                     });
                                 })
                                 .response
-                                .interact(egui::Sense::click());
+                                .interact(egui::Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
                             if selected && moved {
                                 row_resp.scroll_to_me(Some(Align::Center));
                             }
@@ -5197,21 +5198,23 @@ impl App {
                                         status_dot(ui, dot, 2.5);
                                         protocol_badge(ui, &proto);
                                         if kind == PaneKind::Grid {
-                                            let label = ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&title)
-                                                        .small()
-                                                        .strong()
-                                                        .color(if is_active {
-                                                            text_c()
-                                                        } else {
-                                                            muted()
-                                                        }),
+                                            let label = ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&title)
+                                                            .small()
+                                                            .strong()
+                                                            .color(if is_active {
+                                                                text_c()
+                                                            } else {
+                                                                muted()
+                                                            }),
+                                                    )
+                                                    .selectable(false)
+                                                    .truncate()
+                                                    .sense(egui::Sense::click()),
                                                 )
-                                                .selectable(false)
-                                                .truncate()
-                                                .sense(egui::Sense::click()),
-                                            );
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
                                             if label.clicked() {
                                                 actions.push(PaneAction::Focus(idx));
                                             }
@@ -5816,9 +5819,7 @@ impl App {
             resp.request_focus();
             self.active = active;
         }
-        if resp.hovered() {
-            ctx.set_cursor_icon(egui::CursorIcon::Text);
-        }
+        let mut pointer_over_overlay = false;
 
         let sel = self.sessions[active].selection();
         let hover = if resp.hovered() && self.sessions[active].sel_anchor.is_none() {
@@ -5978,7 +5979,7 @@ impl App {
                     .max_rect(bar_max)
                     .id_salt(("hk-inline-prompt", self.sessions[active].id)),
             );
-            egui::Frame::NONE
+            let hk_frame = egui::Frame::NONE
                 .fill(card())
                 .stroke(Stroke::new(1.0, warn()))
                 .corner_radius(CornerRadius::same(7))
@@ -6006,6 +6007,9 @@ impl App {
                         }
                     });
                 });
+            if pointer_pos.is_some_and(|pos| hk_frame.response.rect.contains(pos)) {
+                pointer_over_overlay = true;
+            }
         }
 
         // Floating Paced Multi-Line Paste progress bar (`Stop Paste (Esc)`).
@@ -6027,7 +6031,7 @@ impl App {
                         .max_rect(bar_rect)
                         .id_salt(("paced-paste-bar", self.sessions[active].id)),
                 );
-                egui::Frame::NONE
+                let paste_frame = egui::Frame::NONE
                     .fill(card())
                     .stroke(Stroke::new(1.0, accent()))
                     .corner_radius(CornerRadius::same(7))
@@ -6047,6 +6051,9 @@ impl App {
                             }
                         });
                     });
+                if pointer_pos.is_some_and(|pos| paste_frame.response.rect.contains(pos)) {
+                    pointer_over_overlay = true;
+                }
             }
         }
         if stop_paced_paste {
@@ -6087,7 +6094,7 @@ impl App {
                     .max_rect(bar_max)
                     .id_salt(("exited-remote-bar", self.sessions[active].id)),
             );
-            egui::Frame::NONE
+            let exited_frame = egui::Frame::NONE
                 .fill(card())
                 .stroke(Stroke::new(1.0, border_strong()))
                 .corner_radius(CornerRadius::same(7))
@@ -6135,6 +6142,9 @@ impl App {
                         }
                     });
                 });
+            if pointer_pos.is_some_and(|pos| exited_frame.response.rect.contains(pos)) {
+                pointer_over_overlay = true;
+            }
         }
         if hk_accept_inline {
             let _ = self.sessions[active].write(b"yes\r");
@@ -6173,6 +6183,9 @@ impl App {
                 Pos2::new(grid.right() - pill_w - 10.0, grid.bottom() - pill_h - 8.0),
                 Vec2::new(pill_w, pill_h),
             );
+            if pointer_pos.is_some_and(|pos| pill_rect.contains(pos)) {
+                pointer_over_overlay = true;
+            }
             let jump_resp = ui.interact(
                 pill_rect,
                 ui.make_persistent_id(("scroll-bottom", self.sessions[active].id)),
@@ -6208,6 +6221,9 @@ impl App {
                     .scroll_display(alacritty_terminal::grid::Scroll::Bottom);
                 self.sessions[active].scroll_pixels = 0.0;
             }
+        }
+        if resp.hovered() && !pointer_over_overlay {
+            ctx.set_cursor_icon(egui::CursorIcon::Text);
         }
 
         let has_selection = self.sessions[active].sel_anchor.is_some();
@@ -12531,16 +12547,19 @@ impl App {
                                             ui.make_persistent_id(("tab", id)),
                                             egui::Sense::click_and_drag(),
                                         )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .on_hover_text(if let Some(ref kw) = alert_kw {
                                             format!("{title} — ALERT: matched '{kw}'")
                                         } else {
                                             title.clone()
                                         });
-                                    let close_response = ui.interact(
-                                        close_rect,
-                                        ui.make_persistent_id(("tab-close", id)),
-                                        egui::Sense::click(),
-                                    );
+                                    let close_response = ui
+                                        .interact(
+                                            close_rect,
+                                            ui.make_persistent_id(("tab-close", id)),
+                                            egui::Sense::click(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
                                     if selected && scroll_to_active {
                                         response.scroll_to_me(Some(Align::Center));
                                     }
