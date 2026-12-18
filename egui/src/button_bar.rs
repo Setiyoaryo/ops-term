@@ -5,8 +5,11 @@
 //! user-defined Command Library snippets) and renders a compact 1-click macro
 //! strip above the terminal or Command Composer.
 
-use crate::ui_kit::{accent, bar_frame, border, card, danger, info, muted, ok, pill, text_c, warn};
-use eframe::egui::{self, Align, CornerRadius, FontId, RichText, Stroke, Vec2};
+use crate::ui_kit::{
+    accent, bar_frame, border, danger, info, muted, ok, pill, surface_hover, text_c, tint, warn,
+    CompactButton,
+};
+use eframe::egui::{self, Align, CornerRadius, FontId, Layout, RichText, Stroke, Vec2};
 use opsterm_core::domain::{Command as SavedCommand, SavedSession};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +65,7 @@ pub enum ButtonBarAction {
         insert_to_composer: bool,
     },
     OpenCommandLibrary,
+    CloseBar,
 }
 
 /// Infer vendor from saved device settings, tags, tab title, and live prompt line.
@@ -280,93 +284,105 @@ pub fn show_quick_button_bar(
 ) -> Option<ButtonBarAction> {
     let mut action = None;
     egui::Panel::bottom("quick_macro_bar")
-        .exact_size(27.0)
+        .exact_size(28.0)
         .frame(bar_frame())
         .show(ui, |ui| {
-            egui::ScrollArea::horizontal()
-                .id_salt("quick-macro-scroll")
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| {
-                    ui.set_height(25.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        let badge_col = match vendor {
-                            DetectedVendor::Juniper => info(),
-                            DetectedVendor::Huawei => danger(),
-                            DetectedVendor::CiscoXr | DetectedVendor::CiscoIos => accent(),
-                            DetectedVendor::Mikrotik => warn(),
-                            DetectedVendor::Linux => ok(),
-                            DetectedVendor::Generic => muted(),
-                        };
-                        pill(ui, vendor.badge(), badge_col);
+            ui.horizontal_centered(|ui| {
+                let avail_w = ui.available_width();
+                let badge_col = match vendor {
+                    DetectedVendor::Juniper => info(),
+                    DetectedVendor::Huawei => danger(),
+                    DetectedVendor::CiscoXr | DetectedVendor::CiscoIos => accent(),
+                    DetectedVendor::Mikrotik => warn(),
+                    DetectedVendor::Linux => ok(),
+                    DetectedVendor::Generic => muted(),
+                };
+                pill(ui, vendor.badge(), badge_col);
+                ui.add_space(2.0);
 
-                        for item in macros {
-                            let stroke_col = match item.risk_level.as_str() {
-                                "high" => danger(),
-                                "medium" => warn(),
-                                _ => border(),
-                            };
-                            let btn = egui::Button::new(
-                                RichText::new(&item.label)
-                                    .font(FontId::proportional(11.5))
-                                    .color(text_c()),
-                            )
-                            .fill(card())
-                            .stroke(Stroke::new(0.9, stroke_col))
-                            .corner_radius(CornerRadius::same(5))
-                            .min_size(Vec2::new(0.0, 20.0));
+                // Reserve right-side space for `+ Macro` and always-visible `×` close button.
+                let scroll_max_w = (avail_w - 148.0).max(80.0);
+                egui::ScrollArea::horizontal()
+                    .id_salt("quick-macro-scroll")
+                    .max_width(scroll_max_w)
+                    .auto_shrink([false, true])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().button_padding = Vec2::new(7.0, 2.0);
+                            for item in macros {
+                                let (fill_col, stroke_col, fg_col) = match item.risk_level.as_str()
+                                {
+                                    "high" => (tint(danger(), 22), tint(danger(), 110), danger()),
+                                    "medium" => (tint(warn(), 20), tint(warn(), 100), warn()),
+                                    _ => (
+                                        tint(surface_hover(), 140),
+                                        tint(border(), 160),
+                                        text_c(),
+                                    ),
+                                };
+                                let btn = egui::Button::new(
+                                    RichText::new(&item.label)
+                                        .font(FontId::proportional(11.5))
+                                        .color(fg_col),
+                                )
+                                .fill(fill_col)
+                                .stroke(Stroke::new(0.7, stroke_col))
+                                .corner_radius(CornerRadius::same(4))
+                                .min_size(Vec2::new(0.0, 20.0));
 
-                            let tip = if sync_active {
-                                format!(
-                                    "{}\nClick: broadcast to synced sessions · Shift+Click / Right-Click: edit in Composer",
-                                    item.command
-                                )
-                            } else {
-                                format!(
-                                    "{}\nClick: {} · Shift+Click / Right-Click: edit in Composer",
-                                    item.command,
-                                    if item.default_insert_only {
-                                        "insert in Composer"
-                                    } else {
-                                        "run immediately"
-                                    }
-                                )
-                            };
-                            let resp = ui.add(btn).on_hover_text(tip);
-                            if resp.secondary_clicked() {
-                                action = Some(ButtonBarAction::TriggerCommand {
-                                    item: Box::new(item.clone()),
-                                    insert_to_composer: true,
-                                });
-                            } else if resp.clicked() {
-                                let shift = ui.input(|i| i.modifiers.shift);
-                                action = Some(ButtonBarAction::TriggerCommand {
-                                    item: Box::new(item.clone()),
-                                    insert_to_composer: shift || item.default_insert_only,
-                                });
+                                let tip = if sync_active {
+                                    format!(
+                                        "{}\nClick: broadcast to synced sessions · Shift+Click / Right-Click: edit in Composer",
+                                        item.command
+                                    )
+                                } else {
+                                    format!(
+                                        "{}\nClick: {} · Shift+Click / Right-Click: edit in Composer",
+                                        item.command,
+                                        if item.default_insert_only {
+                                            "insert in Composer"
+                                        } else {
+                                            "run immediately"
+                                        }
+                                    )
+                                };
+                                let resp = ui.add(btn).on_hover_text(tip);
+                                if resp.secondary_clicked() {
+                                    action = Some(ButtonBarAction::TriggerCommand {
+                                        item: Box::new(item.clone()),
+                                        insert_to_composer: true,
+                                    });
+                                } else if resp.clicked() {
+                                    let shift = ui.input(|i| i.modifiers.shift);
+                                    action = Some(ButtonBarAction::TriggerCommand {
+                                        item: Box::new(item.clone()),
+                                        insert_to_composer: shift || item.default_insert_only,
+                                    });
+                                }
                             }
-                        }
-
-                        let manage_btn = egui::Button::new(
-                            RichText::new("+ Macro")
-                                .font(FontId::proportional(11.0))
-                                .color(muted()),
-                        )
-                        .fill(egui::Color32::TRANSPARENT)
-                        .stroke(Stroke::new(0.8, border()))
-                        .corner_radius(CornerRadius::same(5))
-                        .min_size(Vec2::new(0.0, 20.0));
-                        if ui
-                            .add(manage_btn)
-                            .on_hover_text("Customize macros in Command Library")
-                            .clicked()
-                        {
-                            action = Some(ButtonBarAction::OpenCommandLibrary);
-                        }
-                        ui.allocate_space(Vec2::new(4.0, 1.0));
+                        });
                     });
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if ui
+                        .compact("×")
+                        .on_hover_text("Hide Quick Macro Bar (toggle anytime via MACRO pill or View menu)")
+                        .clicked()
+                    {
+                        action = Some(ButtonBarAction::CloseBar);
+                    }
+                    if ui
+                        .compact("+")
+                        .on_hover_text("Customize macros in Command Library")
+                        .clicked()
+                    {
+                        action = Some(ButtonBarAction::OpenCommandLibrary);
+                    }
                 });
-            let _ = Align::Center;
+            });
         });
     action
 }

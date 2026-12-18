@@ -1511,7 +1511,7 @@ struct UiSettings {
     anti_idle_secs: u16,
     #[serde(default)]
     paste_pace: session_stability::PastePace,
-    #[serde(default = "default_true")]
+    #[serde(default, rename = "show_macro_bar")]
     show_button_bar: bool,
 }
 
@@ -1548,7 +1548,7 @@ impl Default for UiSettings {
             audit_log_timestamps: true,
             anti_idle_secs: 0,
             paste_pace: session_stability::PastePace::RouterSafe,
-            show_button_bar: true,
+            show_button_bar: false,
         }
     }
 }
@@ -2101,7 +2101,7 @@ impl App {
             active_paced_paste: None,
             recoverable_snapshot: None,
             last_snapshot_hash: 0,
-            show_button_bar: true,
+            show_button_bar: false,
         };
         app.commands = app.db.list_commands().unwrap_or_default();
         app.refresh_folders();
@@ -12527,7 +12527,7 @@ impl App {
         }
 
         // Compact single-row Command Library chip bar.
-        if self.composer_open && !self.commands.is_empty() {
+        if self.composer_open && !self.commands.is_empty() && !self.show_button_bar {
             let needle = self.command_bar_filter.trim().to_lowercase();
             let visible: Vec<Command> = self
                 .commands
@@ -12719,13 +12719,13 @@ impl App {
                         {
                             self.composer_open = !self.composer_open;
                         }
-                        if !tiny
+                        if !compact
                             && status_pill(
                                 ui,
                                 "MACRO",
                                 self.show_button_bar,
                                 accent(),
-                                "Toggle context-aware Quick Macro Button Bar",
+                                "Show/hide Quick Macro Button Bar",
                             )
                             .clicked()
                         {
@@ -12812,7 +12812,7 @@ impl App {
                         {
                             if status_pill(
                                 ui,
-                                &format!("! {}", truncate_label(&alert_kw, 14)),
+                                &format!("! {}", truncate_label(&alert_kw, 10)),
                                 true,
                                 danger(),
                                 &format!("Click to focus alerting tab: {alert_title}"),
@@ -12909,6 +12909,10 @@ impl App {
                 button_bar::show_quick_button_bar(ui, vendor, &macros, self.sync_input)
             {
                 match bb_act {
+                    button_bar::ButtonBarAction::CloseBar => {
+                        self.show_button_bar = false;
+                        self.save_ui_settings();
+                    }
                     button_bar::ButtonBarAction::OpenCommandLibrary => {
                         self.open_command_library(None);
                     }
@@ -12962,6 +12966,16 @@ impl App {
                             });
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .compact("×")
+                                .on_hover_text(format!(
+                                    "Close Command Composer ({}+Shift+P)",
+                                    primary_key_label()
+                                ))
+                                .clicked()
+                            {
+                                self.composer_open = false;
+                            }
                             let can_send = !self.command.trim().is_empty()
                                 && self.sessions.iter().enumerate().any(|(i, s)| {
                                     !s.exited
