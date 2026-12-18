@@ -5,6 +5,7 @@
 //! `askpass`, per-host deadline) and renders a live NOC Matrix Table with full
 //! per-router output inspection plus 1-click Markdown / CSV report export.
 
+use crate::sp_intel::{count_sp_anomalies, find_intent, SP_INTENTS};
 use crate::ui_kit::{
     accent, border, card, danger, empty_state, form_grid, muted, ok, panel, pill, primary_button,
     section_header, status_pill, text_c, warn, CompactButton,
@@ -18,6 +19,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AuditMode {
+    #[default]
+    RawCommand,
+    ByIntent,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BatchScope {
@@ -39,7 +47,10 @@ pub enum HostRunState {
 pub struct BatchRow {
     pub device_name: String,
     pub host: String,
+    pub vendor_badge: String,
+    pub command_used: String,
     pub state: HostRunState,
+    pub anomalies: usize,
     pub output: String,
 }
 
@@ -62,6 +73,9 @@ impl BatchRow {
 
 pub struct BatchTargetInput {
     pub device_name: String,
+    pub vendor_badge: String,
+    pub command_override: Option<String>,
+    pub skip_reason: Option<String>,
     pub spec: SshSpec,
     pub credential_ref: Option<String>,
     pub secret: Option<String>,
@@ -82,7 +96,7 @@ impl Drop for AskpassGuard {
     }
 }
 
-fn execute_ssh_command_bounded(
+pub(crate) fn execute_ssh_command_bounded(
     mut spec: SshSpec,
     credential_ref: Option<String>,
     secret: Option<String>,
@@ -300,6 +314,8 @@ pub fn export_csv_matrix(rows: &[BatchRow]) -> String {
 
 pub struct BatchAuditState {
     pub open: bool,
+    pub mode: AuditMode,
+    pub selected_intent_id: String,
     pub scope: BatchScope,
     pub selected_folder_id: Option<String>,
     pub tag_query: String,
@@ -318,6 +334,8 @@ impl Default for BatchAuditState {
     fn default() -> Self {
         Self {
             open: false,
+            mode: AuditMode::RawCommand,
+            selected_intent_id: "bgp.summary".into(),
             scope: BatchScope::Folder,
             selected_folder_id: None,
             tag_query: String::new(),
@@ -338,6 +356,10 @@ pub enum BatchUiAction {
     StartRun {
         devices: Vec<SavedSession>,
         effective_command: String,
+    },
+    StartIntentRun {
+        devices: Vec<SavedSession>,
+        intent_id: String,
     },
     CopyText(String),
     SaveNote(String),
@@ -360,11 +382,35 @@ impl BatchAuditState {
         self.cancel = cancel.clone();
         self.rows = targets
             .iter()
-            .map(|t| BatchRow {
-                device_name: t.device_name.clone(),
-                host: t.spec.host.clone(),
-                state: HostRunState::Queued,
-                output: String::new(),
+            .map(|t| {
+                let cmd_used = t
+                    .command_override
+                    .clone()
+                    .unwrap_or_else(|| effective_command.clone());
+                if let Some(reason) = &t.skip_reason {
+                    BatchRow {
+                        device_name: t.device_name.clone(),
+                        host: t.spec.host.clone(),
+                        vendor_badge: t.vendor_badge.clone(),
+                        command_used: cmd_used,
+                        state: HostRunState::Failed {
+                            duration_ms: 0,
+                            exit_code: -3,
+                        },
+                        anomalies: 0,
+                        output: reason.clone(),
+                    }
+                } else {
+                    BatchRow {
+                        device_name: t.device_name.clone(),
+                        host: t.spec.host.clone(),
+                        vendor_badge: t.vendor_badge.clone(),
+                        command_used: cmd_used,
+                        state: HostRunState::Queued,
+                        anomalies: 0,
+                        output: String::new(),
+                    }
+                }
             })
             .collect();
         self.selected_row = 0;
@@ -375,6 +421,7 @@ impl BatchAuditState {
             targets
                 .into_iter()
                 .enumerate()
+                .filter(|(_, t)| t.skip_reason.is_none())
                 .collect::<std::collections::VecDeque<(usize, BatchTargetInput)>>(),
         ));
         let workers = self.concurrency.clamp(1, 8);
@@ -398,11 +445,12 @@ impl BatchAuditState {
                     state: HostRunState::Running,
                     output: String::new(),
                 });
+                let per_target_cmd = item.command_override.as_deref().unwrap_or(&cmd_str);
                 let (state, output) = execute_ssh_command_bounded(
                     item.spec,
                     item.credential_ref,
                     item.secret,
-                    &cmd_str,
+                    per_target_cmd,
                     timeout,
                     &cancel_flag,
                 );
@@ -422,6 +470,7 @@ impl BatchAuditState {
                 if let Some(row) = self.rows.get_mut(msg.index) {
                     row.state = msg.state;
                     if !msg.output.is_empty() || !matches!(row.state, HostRunState::Running) {
+                        row.anomalies = count_sp_anomalies(&msg.output);
                         row.output = msg.output;
                     }
                     updated = true;
@@ -530,29 +579,76 @@ impl BatchAuditState {
                     });
                     ui.end_row();
 
-                    ui.label("Command");
+                    ui.label("Mode");
                     ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.command)
-                                .hint_text("show bgp summary")
-                                .font(FontId::monospace(12.5))
-                                .desired_width(340.0),
-                        );
-                        if !saved_commands.is_empty() {
-                            ui.menu_button("Presets", |ui| {
-                                for c in saved_commands.iter().take(20) {
-                                    if !c.content.contains('\n')
-                                        && ui.button(&c.name).clicked()
-                                    {
-                                        self.command = c.content.clone();
-                                        ui.close();
-                                    }
-                                }
-                            });
+                        if status_pill(
+                            ui,
+                            "Raw CLI Command",
+                            self.mode == AuditMode::RawCommand,
+                            accent(),
+                            "Send the same command to every router",
+                        )
+                        .clicked()
+                        {
+                            self.mode = AuditMode::RawCommand;
                         }
-                        ui.checkbox(&mut self.junos_no_more, "| no-more");
+                        if status_pill(
+                            ui,
+                            "Run by SP Intent (Multi-Vendor)",
+                            self.mode == AuditMode::ByIntent,
+                            accent(),
+                            "Auto-translate intent per router vendor (OcNOS, Junos, XR, IOS, Huawei, MikroTik, Arista)",
+                        )
+                        .clicked()
+                        {
+                            self.mode = AuditMode::ByIntent;
+                        }
                     });
                     ui.end_row();
+
+                    if self.mode == AuditMode::ByIntent {
+                        ui.label("SP Intent");
+                        let cur_intent = find_intent(&self.selected_intent_id)
+                            .map(|i| format!("[{}] {}", i.protocol, i.title))
+                            .unwrap_or_else(|| self.selected_intent_id.clone());
+                        egui::ComboBox::from_id_salt("batch-intent-pick")
+                            .selected_text(cur_intent)
+                            .width(420.0)
+                            .show_ui(ui, |ui| {
+                                for intent in SP_INTENTS {
+                                    ui.selectable_value(
+                                        &mut self.selected_intent_id,
+                                        intent.id.to_string(),
+                                        format!("[{}] {}", intent.protocol, intent.title),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                    } else {
+                        ui.label("Command");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.command)
+                                    .hint_text("show bgp summary")
+                                    .font(FontId::monospace(12.5))
+                                    .desired_width(340.0),
+                            );
+                            if !saved_commands.is_empty() {
+                                ui.menu_button("Presets", |ui| {
+                                    for c in saved_commands.iter().take(20) {
+                                        if !c.content.contains('\n')
+                                            && ui.button(&c.name).clicked()
+                                        {
+                                            self.command = c.content.clone();
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            }
+                            ui.checkbox(&mut self.junos_no_more, "| no-more");
+                        });
+                        ui.end_row();
+                    }
 
                     ui.label("Execution");
                     let matched = self.matching_devices(devices);
@@ -569,19 +665,28 @@ impl BatchAuditState {
                             }
                         } else if ui
                             .add_enabled(
-                                !matched.is_empty() && !self.command.trim().is_empty(),
+                                !matched.is_empty()
+                                    && (self.mode == AuditMode::ByIntent
+                                        || !self.command.trim().is_empty()),
                                 primary_button("Run Parallel Audit"),
                             )
                             .clicked()
                         {
-                            let mut eff = self.command.trim().to_string();
-                            if self.junos_no_more && !eff.contains("no-more") {
-                                eff.push_str(" | no-more");
+                            if self.mode == AuditMode::ByIntent {
+                                action = Some(BatchUiAction::StartIntentRun {
+                                    devices: matched.into_iter().cloned().collect(),
+                                    intent_id: self.selected_intent_id.clone(),
+                                });
+                            } else {
+                                let mut eff = self.command.trim().to_string();
+                                if self.junos_no_more && !eff.contains("no-more") {
+                                    eff.push_str(" | no-more");
+                                }
+                                action = Some(BatchUiAction::StartRun {
+                                    devices: matched.into_iter().cloned().collect(),
+                                    effective_command: eff,
+                                });
                             }
-                            action = Some(BatchUiAction::StartRun {
-                                devices: matched.into_iter().cloned().collect(),
-                                effective_command: eff,
-                            });
                         }
                     });
                     ui.end_row();
@@ -608,10 +713,14 @@ impl BatchAuditState {
                     .iter()
                     .filter(|r| matches!(r.state, HostRunState::Failed { .. }))
                     .count();
+                let anom_cnt = self.rows.iter().filter(|r| r.anomalies > 0).count();
                 let done_cnt = ok_cnt + fail_cnt;
                 ui.horizontal_wrapped(|ui| {
                     pill(ui, &format!("{done_cnt}/{} done", self.rows.len()), accent());
                     pill(ui, &format!("{ok_cnt} OK"), ok());
+                    if anom_cnt > 0 {
+                        pill(ui, &format!("{anom_cnt} ANOMALY"), warn());
+                    }
                     if fail_cnt > 0 {
                         pill(ui, &format!("{fail_cnt} FAILED"), danger());
                     }
@@ -664,7 +773,20 @@ impl BatchAuditState {
                                             ui.label(RichText::new(h).small().strong().color(muted()));
                                         }
                                         ui.end_row();
-                                        for (idx, row) in self.rows.iter().enumerate() {
+                                        let mut order: Vec<usize> = (0..self.rows.len()).collect();
+                                        order.sort_by_key(|&i| {
+                                            let r = &self.rows[i];
+                                            let rank = match r.state {
+                                                HostRunState::Failed { .. } => 0,
+                                                HostRunState::Success { .. } if r.anomalies > 0 => 1,
+                                                HostRunState::Running => 2,
+                                                HostRunState::Queued => 3,
+                                                HostRunState::Success { .. } => 4,
+                                            };
+                                            (rank, std::cmp::Reverse(r.anomalies), i)
+                                        });
+                                        for idx in order {
+                                            let row = &self.rows[idx];
                                             if !needle.is_empty()
                                                 && !row.device_name.to_lowercase().contains(&needle)
                                                 && !row.host.to_lowercase().contains(&needle)
@@ -673,8 +795,14 @@ impl BatchAuditState {
                                                 continue;
                                             }
                                             let selected = self.selected_row == idx;
+                                            let dev_lbl = if row.vendor_badge.is_empty() {
+                                                row.device_name.clone()
+                                            } else {
+                                                format!("{} [{}]", row.device_name, row.vendor_badge)
+                                            };
                                             if ui
-                                                .selectable_label(selected, &row.device_name)
+                                                .selectable_label(selected, dev_lbl)
+                                                .on_hover_text(&row.command_used)
                                                 .clicked()
                                             {
                                                 self.selected_row = idx;
@@ -688,6 +816,9 @@ impl BatchAuditState {
                                             match &row.state {
                                                 HostRunState::Queued => pill(ui, "QUEUED", muted()),
                                                 HostRunState::Running => pill(ui, "RUNNING", warn()),
+                                                HostRunState::Success { .. } if row.anomalies > 0 => {
+                                                    pill(ui, &format!("ANOM ({})", row.anomalies), warn())
+                                                }
                                                 HostRunState::Success { .. } => pill(ui, "OK", ok()),
                                                 HostRunState::Failed { .. } => {
                                                     pill(ui, "FAILED", danger())
@@ -772,16 +903,22 @@ mod tests {
             BatchRow {
                 device_name: "BR-APJII".into(),
                 host: "43.252.157.251".into(),
+                vendor_badge: "JUNOS".into(),
+                command_used: "show bgp summary".into(),
                 state: HostRunState::Success { duration_ms: 340 },
+                anomalies: 0,
                 output: "Groups: 4 Peers: 12 Down peers: 0\n10.0.0.1 Established".into(),
             },
             BatchRow {
                 device_name: "BR-IDC".into(),
                 host: "10.1.255.2".into(),
+                vendor_badge: "HUAWEI".into(),
+                command_used: "display bgp peer".into(),
                 state: HostRunState::Failed {
                     duration_ms: 5000,
                     exit_code: 255,
                 },
+                anomalies: 1,
                 output: "Connection timed out".into(),
             },
         ];

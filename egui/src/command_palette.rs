@@ -46,6 +46,9 @@ pub enum PaletteAction {
     ToggleSmartCli,
     ToggleLiveAlerts,
     OpenBatchAudit,
+    OpenSpTriage,
+    AnalyzeActiveTabLogs,
+    RunSpIntent(String),
     OpenKnownHosts,
     OpenSshConfigImport,
     OpenNetboxSync,
@@ -72,6 +75,7 @@ pub struct CommandPaletteState {
     pub query: String,
     pub selected: usize,
     pub focus: bool,
+    pub vendor_override: Option<crate::sp_intel::SpVendor>,
 }
 
 impl CommandPaletteState {
@@ -80,6 +84,7 @@ impl CommandPaletteState {
             query: String::new(),
             selected: 0,
             focus: true,
+            vendor_override: None,
         }
     }
 }

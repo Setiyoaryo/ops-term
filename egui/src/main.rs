@@ -47,9 +47,11 @@ mod connections;
 mod device_list;
 mod display_backend;
 mod distribution;
+mod log_analyzer;
 mod net_tools;
 mod netbox_sync;
 mod noc_diff;
+mod noc_triage;
 mod quick_connect;
 mod remote_files;
 mod repaint;
@@ -58,6 +60,7 @@ mod session_io;
 mod session_stability;
 mod session_startup;
 mod single_instance;
+mod sp_intel;
 mod ssh_trust;
 mod startup;
 mod terminal_render;
@@ -1119,6 +1122,30 @@ const VENDORS: &[Vendor] = &[
         highlights: &[("failure", [224, 108, 117])],
     },
     Vendor {
+        label: "IP Infusion OcNOS",
+        pager: "ocnos",
+        backspace: "del",
+        login: "# waitfor [>#]\\s*$",
+        commands: &[
+            ("OcNOS: show version", "show version"),
+            ("OcNOS: show bgp summary", "show bgp summary"),
+            ("OcNOS: show ip interface brief", "show ip interface brief"),
+        ],
+        highlights: &[("down", [224, 108, 117]), ("error", [224, 108, 117])],
+    },
+    Vendor {
+        label: "Arista EOS",
+        pager: "arista",
+        backspace: "del",
+        login: "# waitfor [>#]\\s*$",
+        commands: &[
+            ("Arista: show version", "show version"),
+            ("Arista: show bgp summary", "show bgp summary"),
+            ("Arista: show ip interface brief", "show ip interface brief"),
+        ],
+        highlights: &[("down", [224, 108, 117]), ("error", [224, 108, 117])],
+    },
+    Vendor {
         label: "ZTE OLT",
         pager: "none",
         backspace: "bs",
@@ -1443,7 +1470,6 @@ struct LogsViewerState {
     filter: String,
     selected_path: Option<String>,
     content: String,
-    content_search: String,
     msg: Option<String>,
 }
 
@@ -1800,6 +1826,9 @@ struct App {
     ssh_config_import: ssh_trust::SshConfigImportState,
     netbox_sync: netbox_sync::NetboxSyncState,
     batch_audit: batch_audit::BatchAuditState,
+    noc_triage: noc_triage::NocTriageState,
+    log_analyzer: log_analyzer::LogAnalyzerState,
+    sp_calc: net_tools::SpCalcState,
     sftp_transfers: remote_files::TransferQueue,
     sftp_editor: Option<remote_files::RemoteFileEditor>,
     active_paced_paste: Option<session_stability::PacedPasteJob>,
@@ -2096,6 +2125,9 @@ impl App {
             ssh_config_import: ssh_trust::SshConfigImportState::default(),
             netbox_sync: netbox_sync::NetboxSyncState::default(),
             batch_audit: batch_audit::BatchAuditState::default(),
+            noc_triage: noc_triage::NocTriageState::default(),
+            log_analyzer: log_analyzer::LogAnalyzerState::default(),
+            sp_calc: net_tools::SpCalcState::default(),
             sftp_transfers: remote_files::TransferQueue::default(),
             sftp_editor: None,
             active_paced_paste: None,
@@ -2755,8 +2787,26 @@ impl App {
             .backdrop_color(Color32::from_black_alpha(145))
             .show(ctx, |ui| {
                 ui.set_width(540.0);
+                let auto_vendor = self.active_sp_vendor(self.active);
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Command Palette").strong());
+                    let v_lbl = match palette.vendor_override {
+                        Some(v) => v.short().to_string(),
+                        None => format!("Auto ({})", auto_vendor.short()),
+                    };
+                    egui::ComboBox::from_id_salt("palette-vendor-override")
+                        .selected_text(egui::RichText::new(v_lbl).small())
+                        .width(110.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut palette.vendor_override, None, "Auto");
+                            for v in sp_intel::SpVendor::ALL_SELECTABLE {
+                                ui.selectable_value(
+                                    &mut palette.vendor_override,
+                                    Some(v),
+                                    v.label(),
+                                );
+                            }
+                        });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             egui::RichText::new("⏶⏷ move · Enter run · Esc close")
@@ -2780,7 +2830,8 @@ impl App {
                     palette.selected = 0;
                 }
                 ui.add_space(4.0);
-                let items = self.command_palette_entries(&palette.query);
+                let items = self
+                    .command_palette_entries_with_vendor(&palette.query, palette.vendor_override);
                 if items.is_empty() {
                     palette.selected = 0;
                 } else {
@@ -3300,6 +3351,12 @@ impl App {
                                 ui.label(egui::RichText::new(&self.dns_out).monospace().color(text_c()));
                             });
                     }
+                    net_tools::ToolTab::SrLabel
+                    | net_tools::ToolTab::CodeDecoder
+                    | net_tools::ToolTab::MtuCalc => {
+                        self.sp_calc
+                            .show_tab(ui, self.toolbox_tab, &mut copy_text);
+                    }
                 }
             });
         if let Some(text) = copy_text {
@@ -3314,138 +3371,216 @@ impl App {
         if !self.logs_viewer.open {
             return;
         }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.logs_viewer.open = false;
+            return;
+        }
         let mut open = true;
         let mut refresh = false;
+        let mut refresh_active = false;
         let mut load_path: Option<String> = None;
         let mut copy_text: Option<String> = None;
+        let mut save_note: Option<String> = None;
         let mut delete_path: Option<String> = None;
-        egui::Window::new("Session Logs")
+        egui::Window::new("Session Logs & Smart Analyzer")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(780.0)
-            .default_height(460.0)
+            .default_width(940.0)
+            .default_height(580.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.logs_viewer.filter)
-                            .hint_text("Filter log files…")
-                            .desired_width(200.0),
-                    );
-                    if ui.compact("Refresh").clicked() {
-                        refresh = true;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(path) = self.logs_viewer.selected_path.clone() {
-                            if ui.add(danger_ghost_button("Delete file")).clicked() {
-                                delete_path = Some(path);
-                            }
-                            if ui.compact("Copy content").clicked() {
-                                copy_text = Some(self.logs_viewer.content.clone());
+                    for (tab, lbl) in [
+                        (log_analyzer::LogSourceTab::Files, "Saved Files"),
+                        (log_analyzer::LogSourceTab::ActiveTab, "Active Tab"),
+                        (log_analyzer::LogSourceTab::Paste, "Paste Syslog"),
+                    ] {
+                        if status_pill(
+                            ui,
+                            lbl,
+                            self.log_analyzer.source_tab == tab,
+                            accent(),
+                            "Choose log source to analyze",
+                        )
+                        .clicked()
+                        {
+                            self.log_analyzer.source_tab = tab;
+                            if tab == log_analyzer::LogSourceTab::ActiveTab {
+                                refresh_active = true;
                             }
                         }
-                    });
+                    }
+                    ui.separator();
+                    if self.log_analyzer.source_tab == log_analyzer::LogSourceTab::Files {
+                        if ui.compact("Refresh").clicked() {
+                            refresh = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if let Some(path) = self.logs_viewer.selected_path.clone() {
+                                if ui.add(danger_ghost_button("Delete file")).clicked() {
+                                    delete_path = Some(path);
+                                }
+                                if ui.compact("Copy raw").clicked() {
+                                    copy_text = Some(self.logs_viewer.content.clone());
+                                }
+                            }
+                        });
+                    } else if self.log_analyzer.source_tab == log_analyzer::LogSourceTab::ActiveTab
+                    {
+                        if ui.compact("Refresh from Active Tab").clicked() {
+                            refresh_active = true;
+                        }
+                        ui.label(
+                            egui::RichText::new(&self.log_analyzer.active_tab_label)
+                                .small()
+                                .color(muted()),
+                        );
+                    } else if ui.compact("Clear Paste").clicked() {
+                        self.log_analyzer.paste_text.clear();
+                    }
                 });
                 ui.separator();
-                let needle = self.logs_viewer.filter.trim().to_lowercase();
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(230.0);
-                        egui::ScrollArea::vertical()
-                            .id_salt("logs-list-scroll")
-                            .max_height(370.0)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                if self.logs_viewer.entries.is_empty() {
+
+                match self.log_analyzer.source_tab {
+                    log_analyzer::LogSourceTab::Files => {
+                        let needle = self.logs_viewer.filter.trim().to_lowercase();
+                        ui.horizontal_top(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(220.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.logs_viewer.filter)
+                                        .hint_text("Filter log files…")
+                                        .desired_width(210.0),
+                                );
+                                ui.add_space(4.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("logs-list-scroll")
+                                    .max_height(ui.available_height().max(260.0))
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        if self.logs_viewer.entries.is_empty() {
+                                            empty_state(
+                                                ui,
+                                                "No session logs",
+                                                "Enable logging on any tab to capture output.",
+                                            );
+                                        }
+                                        for entry in &self.logs_viewer.entries {
+                                            let title = entry
+                                                .label
+                                                .as_deref()
+                                                .unwrap_or(&entry.file_path);
+                                            if !needle.is_empty()
+                                                && !title.to_lowercase().contains(&needle)
+                                                && !entry
+                                                    .file_path
+                                                    .to_lowercase()
+                                                    .contains(&needle)
+                                            {
+                                                continue;
+                                            }
+                                            let selected = self
+                                                .logs_viewer
+                                                .selected_path
+                                                .as_deref()
+                                                == Some(entry.file_path.as_str());
+                                            let label = format!(
+                                                "{}  ({})",
+                                                truncate_label(title, 22),
+                                                human_bytes(entry.size_bytes.max(0) as u64)
+                                            );
+                                            if ui
+                                                .selectable_label(selected, label)
+                                                .on_hover_text(&entry.file_path)
+                                                .clicked()
+                                            {
+                                                load_path = Some(entry.file_path.clone());
+                                            }
+                                        }
+                                    });
+                            });
+                            ui.separator();
+                            ui.vertical(|ui| {
+                                if let Some(path) = self.logs_viewer.selected_path.clone() {
+                                    let raw = self.logs_viewer.content.clone();
+                                    if let Some(act) =
+                                        self.log_analyzer.show_pane(ui, &raw, &path)
+                                    {
+                                        match act {
+                                            log_analyzer::LogAnalyzerAction::CopyText(t) => {
+                                                copy_text = Some(t);
+                                            }
+                                            log_analyzer::LogAnalyzerAction::SaveNote(n) => {
+                                                save_note = Some(n);
+                                            }
+                                        }
+                                    }
+                                } else {
                                     empty_state(
                                         ui,
-                                        "No session logs yet",
-                                        "Start logging from Session › Start logging or the LOG status pill.",
+                                        "Select a log file",
+                                        "Choose a captured session on the left, or switch to Active Tab / Paste Syslog above.",
                                     );
-                                }
-                                for entry in &self.logs_viewer.entries {
-                                    let title = entry
-                                        .label
-                                        .as_deref()
-                                        .unwrap_or(&entry.file_path);
-                                    if !needle.is_empty()
-                                        && !title.to_lowercase().contains(&needle)
-                                        && !entry.file_path.to_lowercase().contains(&needle)
-                                    {
-                                        continue;
-                                    }
-                                    let selected = self.logs_viewer.selected_path.as_deref()
-                                        == Some(entry.file_path.as_str());
-                                    let label = format!(
-                                        "{}  ({})",
-                                        truncate_label(title, 26),
-                                        human_bytes(entry.size_bytes.max(0) as u64)
-                                    );
-                                    if ui
-                                        .selectable_label(selected, label)
-                                        .on_hover_text(&entry.file_path)
-                                        .clicked()
-                                    {
-                                        load_path = Some(entry.file_path.clone());
-                                    }
                                 }
                             });
-                    });
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Search inside log").small().color(muted()));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.logs_viewer.content_search)
-                                    .hint_text("filter matching lines…")
-                                    .desired_width(240.0),
-                            );
                         });
-                        egui::ScrollArea::both()
-                            .id_salt("log-content-scroll")
-                            .max_height(340.0)
-                            .auto_shrink([false, false])
+                    }
+                    log_analyzer::LogSourceTab::ActiveTab => {
+                        let raw = self.log_analyzer.active_tab_text.clone();
+                        let lbl = self.log_analyzer.active_tab_label.clone();
+                        if raw.trim().is_empty() {
+                            empty_state(
+                                ui,
+                                "Active tab has no scrollback yet",
+                                "Run a command (e.g. show log messages | last 200) and click Refresh from Active Tab.",
+                            );
+                        } else if let Some(act) = self.log_analyzer.show_pane(ui, &raw, &lbl) {
+                            match act {
+                                log_analyzer::LogAnalyzerAction::CopyText(t) => copy_text = Some(t),
+                                log_analyzer::LogAnalyzerAction::SaveNote(n) => save_note = Some(n),
+                            }
+                        }
+                    }
+                    log_analyzer::LogSourceTab::Paste => {
+                        egui::ScrollArea::vertical()
+                            .id_salt("log-paste-input-scroll")
+                            .max_height(110.0)
                             .show(ui, |ui| {
-                                if self.logs_viewer.selected_path.is_none() {
-                                    empty_state(ui, "Select a log file", "Choose a captured session on the left to inspect.");
-                                } else {
-                                    let q = self.logs_viewer.content_search.trim().to_lowercase();
-                                    if q.is_empty() {
-                                        ui.label(
-                                            egui::RichText::new(&self.logs_viewer.content)
-                                                .monospace()
-                                                .small()
-                                                .color(text_c()),
-                                        );
-                                    } else {
-                                        let filtered: String = self
-                                            .logs_viewer
-                                            .content
-                                            .lines()
-                                            .filter(|l| l.to_lowercase().contains(&q))
-                                            .collect::<Vec<_>>()
-                                            .join("\n");
-                                        ui.label(
-                                            egui::RichText::new(if filtered.is_empty() {
-                                                "(no matching lines)"
-                                            } else {
-                                                &filtered
-                                            })
-                                            .monospace()
-                                            .small()
-                                            .color(text_c()),
-                                        );
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.log_analyzer.paste_text)
+                                        .hint_text("Paste noisy router syslog / show log / dmesg output here…")
+                                        .font(egui::FontId::monospace(11.0))
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(4),
+                                );
+                            });
+                        ui.add_space(4.0);
+                        let raw = self.log_analyzer.paste_text.clone();
+                        if !raw.trim().is_empty() {
+                            if let Some(act) =
+                                self.log_analyzer.show_pane(ui, &raw, "pasted-syslog")
+                            {
+                                match act {
+                                    log_analyzer::LogAnalyzerAction::CopyText(t) => {
+                                        copy_text = Some(t);
+                                    }
+                                    log_analyzer::LogAnalyzerAction::SaveNote(n) => {
+                                        save_note = Some(n);
                                     }
                                 }
-                            });
-                    });
-                });
+                            }
+                        }
+                    }
+                }
                 if let Some(msg) = &self.logs_viewer.msg {
                     ui.label(egui::RichText::new(msg).small().color(muted()));
                 }
             });
         if refresh {
             self.refresh_logs();
+        }
+        if refresh_active {
+            self.capture_active_tab_into_log_analyzer();
         }
         if let Some(path) = load_path {
             self.logs_viewer.selected_path = Some(path.clone());
@@ -3482,6 +3617,12 @@ impl App {
         }
         if let Some(text) = copy_text {
             self.copy_to_clipboard(ctx, text);
+        }
+        if let Some(note) = save_note {
+            self.scratch.push(note);
+            save_scratch(&self.scratch);
+            self.show_scratch = true;
+            self.toast = Some(("Saved log summary to Scratchpad".into(), Instant::now()));
         }
         if !open {
             self.logs_viewer.open = false;
@@ -6076,6 +6217,8 @@ impl App {
             String::new()
         };
         let smart_target = extract_network_target(&selected_text);
+        let pivot_token = sp_intel::detect_pivot_token(&selected_text);
+        let active_vendor = self.active_sp_vendor(active);
         let is_logging = self.sessions[active].log_path.is_some();
         let mut menu_copy = false;
         let mut menu_paste = false;
@@ -6098,6 +6241,8 @@ impl App {
         let mut menu_trace: Option<String> = None;
         let mut menu_tcp: Option<String> = None;
         let mut menu_subnet: Option<(String, Option<u32>, bool)> = None;
+        let mut menu_pivot_cmd: Option<(String, bool)> = None;
+        let mut menu_analyze_logs = false;
         resp.context_menu(|ui| {
             if ui
                 .add_enabled(has_selection, egui::Button::new("Copy"))
@@ -6192,6 +6337,40 @@ impl App {
                     menu_save_cmd = true;
                     ui.close();
                 }
+            }
+            if let Some(ref tok) = pivot_token {
+                let cmds = sp_intel::pivot_commands(tok, active_vendor);
+                if !cmds.is_empty() {
+                    ui.separator();
+                    let menu_title = format!(
+                        "SP Pivot [{}] ({}: {})",
+                        active_vendor.short(),
+                        tok.kind.label(),
+                        truncate_label(&tok.value, 24)
+                    );
+                    ui.menu_button(menu_title, |ui| {
+                        for (lbl, cli) in cmds {
+                            if ui
+                                .button(format!("{lbl}  —  {}", truncate_label(&cli, 42)))
+                                .on_hover_text(format!(
+                                    "{cli}\nClick: run · Shift+Click: insert in Composer"
+                                ))
+                                .clicked()
+                            {
+                                let shift = ui.input(|i| i.modifiers.shift);
+                                menu_pivot_cmd = Some((cli, shift));
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            }
+            if ui
+                .button("Analyze active tab logs (Smart Log Analyzer)…")
+                .clicked()
+            {
+                menu_analyze_logs = true;
+                ui.close();
             }
             ui.separator();
             if ui
@@ -6332,6 +6511,12 @@ impl App {
         if menu_reset_modes {
             self.sessions[active].reset_terminal_modes();
             self.toast = Some(("Reset terminal modes".into(), Instant::now()));
+        }
+        if let Some((cli, insert_only)) = menu_pivot_cmd {
+            self.send_or_insert_cli(active, &cli, insert_only);
+        }
+        if menu_analyze_logs {
+            self.open_log_analyzer_for_active_tab();
         }
         if menu_send_clear {
             self.write_terminal_input(active, &[0x0c]);
@@ -8154,6 +8339,52 @@ impl App {
         ));
     }
 
+    fn active_sp_vendor(&self, index: usize) -> sp_intel::SpVendor {
+        let Some(sess) = self.sessions.get(index) else {
+            return sp_intel::SpVendor::Generic;
+        };
+        let is_local = matches!(sess.origin, Origin::Local);
+        let prompt_hint = sess.current_prompt_line_hint();
+        let saved_dev = sess
+            .saved_id
+            .as_deref()
+            .and_then(|sid| self.devices.iter().find(|d| d.id == sid));
+        sp_intel::SpVendor::from_detected(button_bar::detect_vendor(
+            is_local,
+            &sess.title,
+            saved_dev,
+            &prompt_hint,
+        ))
+    }
+
+    fn send_or_insert_cli(&mut self, index: usize, cli: &str, insert_only: bool) {
+        if insert_only {
+            self.command = cli.to_string();
+            self.composer_open = true;
+        } else if index < self.sessions.len() {
+            let mut payload = cli.as_bytes().to_vec();
+            payload.push(b'\r');
+            self.write_terminal_input(index, &payload);
+        }
+    }
+
+    fn capture_active_tab_into_log_analyzer(&mut self) {
+        if let Some(sess) = self.sessions.get(self.active) {
+            self.log_analyzer.active_tab_text = sess.scrollback_lines_vec().join("\n");
+            self.log_analyzer.active_tab_label = format!("tab: {}", sess.title);
+        } else {
+            self.log_analyzer.active_tab_text.clear();
+            self.log_analyzer.active_tab_label.clear();
+        }
+    }
+
+    fn open_log_analyzer_for_active_tab(&mut self) {
+        self.capture_active_tab_into_log_analyzer();
+        self.log_analyzer.source_tab = log_analyzer::LogSourceTab::ActiveTab;
+        self.logs_viewer.open = true;
+        self.refresh_logs();
+    }
+
     fn start_batch_audit_run(&mut self, targets: Vec<SavedSession>, effective_command: String) {
         let mut inputs = Vec::with_capacity(targets.len());
         for saved in &targets {
@@ -8161,14 +8392,87 @@ impl App {
             let secret = credential_ref
                 .as_ref()
                 .and_then(|reference| self.vault.as_ref()?.get_secret(reference));
+            let vendor = sp_intel::SpVendor::from_detected(button_bar::detect_vendor(
+                false,
+                &saved.name,
+                Some(saved),
+                "",
+            ));
             inputs.push(batch_audit::BatchTargetInput {
                 device_name: saved.name.clone(),
+                vendor_badge: vendor.short().to_string(),
+                command_override: None,
+                skip_reason: None,
                 spec: self.spec_for(saved),
                 credential_ref,
                 secret,
             });
         }
         self.batch_audit.launch(inputs, effective_command);
+    }
+
+    fn start_batch_audit_intent_run(&mut self, targets: Vec<SavedSession>, intent_id: String) {
+        let Some(intent) = sp_intel::find_intent(&intent_id) else {
+            return;
+        };
+        let mut inputs = Vec::with_capacity(targets.len());
+        for saved in &targets {
+            let credential_ref = saved.credential_ref.clone().filter(|r| !r.is_empty());
+            let secret = credential_ref
+                .as_ref()
+                .and_then(|reference| self.vault.as_ref()?.get_secret(reference));
+            let vendor = sp_intel::SpVendor::from_detected(button_bar::detect_vendor(
+                false,
+                &saved.name,
+                Some(saved),
+                "",
+            ));
+            let translated = intent.translate(vendor).map(str::to_string);
+            let skip_reason = if translated.is_none() {
+                Some(format!(
+                    "Skipped: intent '{}' is not mapped for {}",
+                    intent.title,
+                    vendor.label()
+                ))
+            } else {
+                None
+            };
+            inputs.push(batch_audit::BatchTargetInput {
+                device_name: saved.name.clone(),
+                vendor_badge: vendor.short().to_string(),
+                command_override: translated,
+                skip_reason,
+                spec: self.spec_for(saved),
+                credential_ref,
+                secret,
+            });
+        }
+        self.batch_audit
+            .launch(inputs, format!("[intent] {}", intent.title));
+    }
+
+    fn start_noc_triage_run(
+        &mut self,
+        pe_a: SavedSession,
+        vendor_a: sp_intel::SpVendor,
+        pe_b: Option<(SavedSession, sp_intel::SpVendor)>,
+    ) {
+        let build_input = |saved: &SavedSession, vendor: sp_intel::SpVendor| {
+            let credential_ref = saved.credential_ref.clone().filter(|r| !r.is_empty());
+            let secret = credential_ref
+                .as_ref()
+                .and_then(|reference| self.vault.as_ref()?.get_secret(reference));
+            noc_triage::TriageTargetInput {
+                device_name: saved.name.clone(),
+                spec: self.spec_for(saved),
+                credential_ref,
+                secret,
+                vendor,
+            }
+        };
+        let ta = build_input(&pe_a, vendor_a);
+        let tb = pe_b.map(|(d, v)| build_input(&d, v));
+        self.noc_triage.launch(ta, tb);
     }
 
     fn sftp_transfer_auth(
@@ -8256,7 +8560,16 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     fn command_palette_entries(&self, query: &str) -> Vec<command_palette::PaletteEntry> {
+        self.command_palette_entries_with_vendor(query, None)
+    }
+
+    fn command_palette_entries_with_vendor(
+        &self,
+        query: &str,
+        vendor_override: Option<sp_intel::SpVendor>,
+    ) -> Vec<command_palette::PaletteEntry> {
         use command_palette::{match_score, PaletteAction, PaletteEntry};
         let mut all = vec![
             PaletteEntry {
@@ -8303,8 +8616,24 @@ impl App {
             },
             PaletteEntry {
                 category: "NOC & CLI",
+                title: "SP Triage Pack (Multi-Vendor & E2E PE-A vs PE-B)…".into(),
+                detail: "Run BGP/BFD/IGP/MPLS/SR/L2VPN/L3VPN playbooks across 1 or 2 routers"
+                    .into(),
+                shortcut: "Ctrl+Shift+N",
+                action: PaletteAction::OpenSpTriage,
+            },
+            PaletteEntry {
+                category: "NOC & CLI",
+                title: "Analyze Active Tab Logs (Smart Log Analyzer)…".into(),
+                detail: "Filter errors, collapse repeated flaps, and get root-cause hints".into(),
+                shortcut: "",
+                action: PaletteAction::AnalyzeActiveTabLogs,
+            },
+            PaletteEntry {
+                category: "NOC & CLI",
                 title: "Parallel Multi-Router Batch Audit…".into(),
-                detail: "Run a read-only check across a folder or tag and export matrix".into(),
+                detail: "Run a read-only check or multi-vendor SP intent across a folder or tag"
+                    .into(),
                 shortcut: "",
                 action: PaletteAction::OpenBatchAudit,
             },
@@ -8657,6 +8986,18 @@ impl App {
                 action: PaletteAction::ConnectDevice(i),
             });
         }
+        let eff_vendor = vendor_override.unwrap_or_else(|| self.active_sp_vendor(self.active));
+        for intent in sp_intel::SP_INTENTS {
+            if let Some(cli) = intent.translate(eff_vendor) {
+                all.push(PaletteEntry {
+                    category: intent.protocol,
+                    title: format!("{} [{}]", intent.title, eff_vendor.short()),
+                    detail: format!("{cli}  ·  {}", intent.keywords),
+                    shortcut: "",
+                    action: PaletteAction::RunSpIntent(cli.to_string()),
+                });
+            }
+        }
         for (i, c) in self.commands.iter().enumerate() {
             all.push(PaletteEntry {
                 category: "Command",
@@ -8813,6 +9154,15 @@ impl App {
             }
             PaletteAction::OpenBatchAudit => {
                 self.batch_audit.open = true;
+            }
+            PaletteAction::OpenSpTriage => {
+                self.noc_triage.open = true;
+            }
+            PaletteAction::AnalyzeActiveTabLogs => {
+                self.open_log_analyzer_for_active_tab();
+            }
+            PaletteAction::RunSpIntent(cli) => {
+                self.send_or_insert_cli(self.active, &cli, false);
             }
             PaletteAction::OpenKnownHosts => {
                 self.known_hosts_mgr.reload();
@@ -10985,7 +11335,7 @@ fn pager_command(ov: &Option<serde_json::Value>) -> Option<String> {
     let o = ov.as_ref()?;
     match o.get("pager")?.as_str()? {
         "huawei" => Some("screen-length 0 temporary".into()),
-        "cisco" => Some("terminal length 0".into()),
+        "cisco" | "ocnos" | "arista" => Some("terminal length 0".into()),
         "juniper" => Some("set cli screen-length 0".into()),
         "mikrotik" => Some("/terminal print".into()),
         "custom" => o
@@ -11505,6 +11855,9 @@ impl App {
             if ctx.input_mut(|i| i.consume_key(primary_shift, egui::Key::O)) {
                 self.open_hint_mode();
             }
+            if ctx.input_mut(|i| i.consume_key(primary_shift, egui::Key::N)) {
+                self.noc_triage.open = !self.noc_triage.open;
+            }
             if ctx.input_mut(|i| i.consume_key(primary_shift, egui::Key::M)) {
                 self.show_timestamps = !self.show_timestamps;
                 self.save_ui_settings();
@@ -11957,6 +12310,13 @@ impl App {
                             self.diff_window.open = true;
                             ui.close();
                         }
+                        if ui
+                            .button("SP Triage Pack (Multi-Vendor & E2E)… (Ctrl+Shift+N)")
+                            .clicked()
+                        {
+                            self.noc_triage.open = true;
+                            ui.close();
+                        }
                         if ui.button("Parallel Multi-Router Batch Audit…").clicked() {
                             self.batch_audit.open = true;
                             ui.close();
@@ -11995,7 +12355,7 @@ impl App {
                             self.open_command_library(None);
                             ui.close();
                         }
-                        if ui.button("Session logs viewer…").clicked() {
+                        if ui.button("Session logs & Smart Log Analyzer…").clicked() {
                             self.logs_viewer.open = true;
                             self.refresh_logs();
                             ui.close();
@@ -13921,7 +14281,7 @@ impl App {
                                 .selected_text(ed.pager.clone())
                                 .width(115.0)
                                 .show_ui(ui, |ui| {
-                                    for p in ["none", "huawei", "cisco", "juniper", "mikrotik"] {
+                                    for p in ["none", "ocnos", "arista", "huawei", "cisco", "juniper", "mikrotik"] {
                                         ui.selectable_value(&mut ed.pager, p.to_string(), p);
                                     }
                                 });
@@ -15432,6 +15792,9 @@ impl App {
                 } => {
                     self.start_batch_audit_run(devices, effective_command);
                 }
+                batch_audit::BatchUiAction::StartIntentRun { devices, intent_id } => {
+                    self.start_batch_audit_intent_run(devices, intent_id);
+                }
                 batch_audit::BatchUiAction::CopyText(text) => {
                     self.copy_to_clipboard(&ctx, text);
                 }
@@ -15440,6 +15803,28 @@ impl App {
                     save_scratch(&self.scratch);
                     self.show_scratch = true;
                     self.toast = Some(("Saved audit report to Scratchpad".into(), Instant::now()));
+                }
+            }
+        }
+
+        // One-Click SP Triage Pack & PE-A vs PE-B End-to-End Check.
+        if let Some(act) = self.noc_triage.show(&ctx, &self.devices) {
+            match act {
+                noc_triage::NocTriageAction::StartRun {
+                    pe_a,
+                    vendor_a,
+                    pe_b,
+                } => {
+                    self.start_noc_triage_run(*pe_a, vendor_a, pe_b.map(|b| *b));
+                }
+                noc_triage::NocTriageAction::CopyText(text) => {
+                    self.copy_to_clipboard(&ctx, text);
+                }
+                noc_triage::NocTriageAction::SaveNote(note) => {
+                    self.scratch.push(note);
+                    save_scratch(&self.scratch);
+                    self.show_scratch = true;
+                    self.toast = Some(("Saved triage report to Scratchpad".into(), Instant::now()));
                 }
             }
         }

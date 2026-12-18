@@ -14,11 +14,13 @@ use opsterm_core::domain::{Command as SavedCommand, SavedSession};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetectedVendor {
+    OcNos,
     Juniper,
     Huawei,
     CiscoXr,
     CiscoIos,
     Mikrotik,
+    Arista,
     Linux,
     Generic,
 }
@@ -26,11 +28,13 @@ pub enum DetectedVendor {
 impl DetectedVendor {
     pub fn badge(self) -> &'static str {
         match self {
+            Self::OcNos => "OCNOS",
             Self::Juniper => "JUNOS",
             Self::Huawei => "HUAWEI",
             Self::CiscoXr => "IOS-XR",
             Self::CiscoIos => "CISCO",
             Self::Mikrotik => "ROUTEROS",
+            Self::Arista => "ARISTA",
             Self::Linux => "LINUX",
             Self::Generic => "MACROS",
         }
@@ -39,11 +43,13 @@ impl DetectedVendor {
     pub fn matches_profile_str(self, profile: &str) -> bool {
         let p = profile.to_ascii_lowercase();
         match self {
+            Self::OcNos => p.contains("ocnos") || p.contains("ip infusion") || p.contains("ipi"),
             Self::Juniper => p.contains("juniper") || p.contains("junos"),
             Self::Huawei => p.contains("huawei") || p.contains("vrp"),
             Self::CiscoXr => p.contains("xr") || p.contains("cisco"),
             Self::CiscoIos => p.contains("cisco") || p.contains("ios") || p.contains("nxos"),
             Self::Mikrotik => p.contains("mikrotik") || p.contains("routeros"),
+            Self::Arista => p.contains("arista") || p.contains("eos"),
             Self::Linux => p.contains("linux") || p.contains("ubuntu") || p.contains("debian"),
             Self::Generic => true,
         }
@@ -86,6 +92,8 @@ pub fn detect_vendor(
             .and_then(|v| v.as_str())
         {
             match pager.to_ascii_lowercase().as_str() {
+                "ocnos" => return DetectedVendor::OcNos,
+                "arista" => return DetectedVendor::Arista,
                 "juniper" => return DetectedVendor::Juniper,
                 "huawei" => return DetectedVendor::Huawei,
                 "cisco" => {
@@ -102,6 +110,18 @@ pub fn detect_vendor(
         }
         for tag in &dev.tags {
             let t = tag.to_ascii_lowercase();
+            if t.contains("ocnos")
+                || t.contains("ipinfusion")
+                || t == "ipi"
+                || t.contains("edgecore")
+                || t.contains("ufispace")
+                || t.contains("whitebox")
+            {
+                return DetectedVendor::OcNos;
+            }
+            if t.contains("arista") || t == "eos" {
+                return DetectedVendor::Arista;
+            }
             if t.contains("junos") || t.contains("juniper") {
                 return DetectedVendor::Juniper;
             }
@@ -145,7 +165,15 @@ pub fn detect_vendor(
     }
 
     let title_l = tab_title.to_ascii_lowercase();
-    if title_l.contains("junos") || title_l.contains("juniper") {
+    if title_l.contains("ocnos")
+        || title_l.contains("ipinfusion")
+        || title_l.contains("edgecore")
+        || title_l.contains("ufispace")
+    {
+        DetectedVendor::OcNos
+    } else if title_l.contains("arista") {
+        DetectedVendor::Arista
+    } else if title_l.contains("junos") || title_l.contains("juniper") {
         DetectedVendor::Juniper
     } else if title_l.contains("huawei") {
         DetectedVendor::Huawei
@@ -162,6 +190,21 @@ pub fn detect_vendor(
 
 fn builtin_presets(vendor: DetectedVendor) -> &'static [(&'static str, &'static str)] {
     match vendor {
+        DetectedVendor::OcNos => &[
+            ("BGP Sum", "show bgp summary"),
+            ("BFD Sess", "show bfd sessions"),
+            ("ISIS Nei", "show isis neighbor"),
+            ("L2 Circuit", "show mpls l2-circuit"),
+            ("Intf Br", "show ip interface brief"),
+            ("Log Tail", "show logging | tail 30"),
+        ],
+        DetectedVendor::Arista => &[
+            ("BGP Sum", "show bgp summary"),
+            ("BFD Peers", "show bfd peers"),
+            ("ISIS Nei", "show isis neighbors"),
+            ("Intf Br", "show ip interface brief"),
+            ("Log Tail", "show logging last 30 lines"),
+        ],
         DetectedVendor::Juniper => &[
             ("BGP Sum", "show bgp summary"),
             ("OSPF Nei", "show ospf neighbor"),
@@ -290,9 +333,12 @@ pub fn show_quick_button_bar(
             ui.horizontal_centered(|ui| {
                 let avail_w = ui.available_width();
                 let badge_col = match vendor {
+                    DetectedVendor::OcNos => info(),
                     DetectedVendor::Juniper => info(),
                     DetectedVendor::Huawei => danger(),
-                    DetectedVendor::CiscoXr | DetectedVendor::CiscoIos => accent(),
+                    DetectedVendor::CiscoXr | DetectedVendor::CiscoIos | DetectedVendor::Arista => {
+                        accent()
+                    }
                     DetectedVendor::Mikrotik => warn(),
                     DetectedVendor::Linux => ok(),
                     DetectedVendor::Generic => muted(),

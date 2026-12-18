@@ -14,13 +14,19 @@ pub enum ToolTab {
     Ping,
     Traceroute,
     Dns,
+    SrLabel,
+    CodeDecoder,
+    MtuCalc,
 }
 
 impl ToolTab {
-    pub const ALL: [(Self, &'static str); 7] = [
+    pub const ALL: [(Self, &'static str); 10] = [
         (Self::SubnetV4, "IPv4"),
         (Self::SubnetV6, "IPv6"),
         (Self::IsoNet, "ISO/NET"),
+        (Self::SrLabel, "SRGB/SID"),
+        (Self::CodeDecoder, "Decoder"),
+        (Self::MtuCalc, "MTU"),
         (Self::TcpProbe, "TCP Probe"),
         (Self::Ping, "Ping"),
         (Self::Traceroute, "Trace"),
@@ -371,6 +377,383 @@ pub fn probe_tcp(host: &str, ports: &[u16], timeout_ms: u64) -> String {
     lines.join("\n")
 }
 
+/// Convert SRGB base + size + SID index into an absolute MPLS label.
+pub fn srgb_index_to_label(base: u32, size: u32, index: u32) -> Result<u32, String> {
+    if size == 0 {
+        return Err("SRGB size must be > 0".into());
+    }
+    if index >= size {
+        return Err(format!(
+            "SID index {index} exceeds SRGB size {size} (max {})",
+            size - 1
+        ));
+    }
+    base.checked_add(index)
+        .filter(|&l| l <= 1_048_575)
+        .ok_or_else(|| "Resulting MPLS label exceeds 20-bit limit (1048575)".into())
+}
+
+/// Convert an absolute MPLS label back into an SR SID index within an SRGB.
+pub fn srgb_label_to_index(base: u32, size: u32, label: u32) -> Result<u32, String> {
+    if size == 0 {
+        return Err("SRGB size must be > 0".into());
+    }
+    let end = base.saturating_add(size - 1);
+    if label < base || label > end {
+        return Err(format!("Label {label} is outside SRGB [{base}..{end}]"));
+    }
+    Ok(label - base)
+}
+
+pub fn decode_juniper_l2circuit_flag(code: &str) -> &'static str {
+    match code.trim().to_ascii_uppercase().as_str() {
+        "UP" => "Up — operational",
+        "DN" => "Down — local or remote interface/LSP down",
+        "AD" => "Admin down — circuit administratively disabled",
+        "NP" => "Interface not present (physical/logical AC missing)",
+        "MM" => "MTU mismatch between local and remote PE",
+        "OR" => "Out of range — VLAN/interface/label out of range",
+        "OL" => "No outgoing label (check LDP/SR/RSVP transport LSP in inet.3)",
+        "LD" => "Local site/interface signaled down",
+        "RD" => "Remote site signaled down",
+        "EM" => "Encapsulation mismatch (e.g. ethernet vs ethernet-vlan)",
+        "CM" => "Control-word mismatch between PE-A and PE-B",
+        "TM" => "Encapsulation type mismatch",
+        "ST" => "Standby pseudowire",
+        "VC-DN" => "Virtual circuit down",
+        "RM" => "Remote PE signaled status down",
+        "NC" => "Interface encapsulation not CCC/TCC/VPLS",
+        "WE" => "Wrong encapsulation",
+        "BK" => "Backup connection",
+        _ => "Unknown Juniper l2circuit flag (try: UP, DN, NP, MM, OL, LD, RD, EM, CM, OR, ST)",
+    }
+}
+
+pub fn decode_bgp_notification(code: u8, subcode: u8) -> (&'static str, &'static str) {
+    match code {
+        1 => (
+            "Message Header Error",
+            match subcode {
+                1 => "Connection Not Synchronized",
+                2 => "Bad Message Length",
+                3 => "Bad Message Type",
+                _ => "Unspecific / Reserved",
+            },
+        ),
+        2 => (
+            "OPEN Message Error",
+            match subcode {
+                1 => "Unsupported Version Number",
+                2 => "Bad Peer AS",
+                3 => "Bad BGP Identifier",
+                4 => "Unsupported Optional Parameter",
+                6 => "Unacceptable Hold Time",
+                7 => "Unsupported Capability",
+                _ => "Unspecific / Reserved",
+            },
+        ),
+        3 => (
+            "UPDATE Message Error",
+            match subcode {
+                1 => "Malformed Attribute List",
+                2 => "Unrecognized Well-known Attribute",
+                3 => "Missing Well-known Attribute",
+                4 => "Attribute Flags Error",
+                5 => "Attribute Length Error",
+                6 => "Invalid ORIGIN Attribute",
+                8 => "Invalid NEXT_HOP Attribute",
+                9 => "Optional Attribute Error",
+                10 => "Invalid Network Field",
+                11 => "Malformed AS_PATH",
+                _ => "Unspecific / Reserved",
+            },
+        ),
+        4 => (
+            "Hold Timer Expired",
+            "No KEEPALIVE received within hold time",
+        ),
+        5 => (
+            "Finite State Machine Error",
+            "Unexpected BGP message for current FSM state",
+        ),
+        6 => (
+            "Cease",
+            match subcode {
+                1 => "Maximum Number of Prefixes Reached",
+                2 => "Administrative Shutdown",
+                3 => "Peer De-configured",
+                4 => "Administrative Reset",
+                5 => "Connection Rejected",
+                6 => "Other Configuration Change",
+                7 => "Connection Collision Resolution",
+                8 => "Out of Resources",
+                9 => "Hard Reset",
+                _ => "Unspecific / Reserved",
+            },
+        ),
+        _ => ("Unknown BGP Notification Code", "Valid codes are 1..6"),
+    }
+}
+
+pub fn asn_plain_to_dot(plain: u32) -> String {
+    format!("{}.{}", plain >> 16, plain & 0xFFFF)
+}
+
+pub fn asn_dot_to_plain(dot: &str) -> Result<u32, String> {
+    let (hi_s, lo_s) = dot
+        .trim()
+        .split_once('.')
+        .ok_or_else(|| "Enter asdot format like 1.100 or 6.5000".to_string())?;
+    let hi: u32 = hi_s
+        .parse()
+        .map_err(|_| "Invalid high 16-bit ASN".to_string())?;
+    let lo: u32 = lo_s
+        .parse()
+        .map_err(|_| "Invalid low 16-bit ASN".to_string())?;
+    if hi > 65535 || lo > 65535 {
+        return Err("Each asdot part must be 0..65535".into());
+    }
+    Ok((hi << 16) | lo)
+}
+
+/// Calculate encapsulation overhead and required physical L2 wire MTU (excluding FCS/preamble).
+pub fn calc_mtu_overhead(
+    payload_mtu: u32,
+    vlan_tags: u32,
+    mpls_labels: u32,
+    control_word: bool,
+    gre: bool,
+    vxlan: bool,
+    ipsec: bool,
+) -> (u32, u32) {
+    let overhead = 14 // Ethernet header
+        + vlan_tags.saturating_mul(4)
+        + mpls_labels.saturating_mul(4)
+        + if control_word { 4 } else { 0 }
+        + if gre { 24 } else { 0 }
+        + if vxlan { 50 } else { 0 }
+        + if ipsec { 56 } else { 0 };
+    (overhead, payload_mtu.saturating_add(overhead))
+}
+
+#[derive(Clone, Debug)]
+pub struct SpCalcState {
+    pub srgb_base: u32,
+    pub srgb_size: u32,
+    pub sid_index: u32,
+    pub mpls_label: u32,
+    pub l2_flag: String,
+    pub bgp_code: u8,
+    pub bgp_subcode: u8,
+    pub asn_input: String,
+    pub mtu_payload: u32,
+    pub mtu_vlans: u32,
+    pub mtu_mpls: u32,
+    pub mtu_cw: bool,
+    pub mtu_gre: bool,
+    pub mtu_vxlan: bool,
+    pub mtu_ipsec: bool,
+}
+
+impl Default for SpCalcState {
+    fn default() -> Self {
+        Self {
+            srgb_base: 16000,
+            srgb_size: 8000,
+            sid_index: 100,
+            mpls_label: 16100,
+            l2_flag: "MM".into(),
+            bgp_code: 6,
+            bgp_subcode: 1,
+            asn_input: "131072".into(),
+            mtu_payload: 1500,
+            mtu_vlans: 1,
+            mtu_mpls: 3,
+            mtu_cw: false,
+            mtu_gre: false,
+            mtu_vxlan: false,
+            mtu_ipsec: false,
+        }
+    }
+}
+
+impl SpCalcState {
+    pub fn show_tab(
+        &mut self,
+        ui: &mut eframe::egui::Ui,
+        tab: ToolTab,
+        copy_text: &mut Option<String>,
+    ) {
+        use crate::ui_kit::{accent, danger, muted, ok, text_c, CompactButton};
+        use eframe::egui::{self, FontId, RichText};
+        match tab {
+            ToolTab::SrLabel => {
+                ui.label(RichText::new("SRGB (Segment Routing Global Block)").strong());
+                ui.horizontal(|ui| {
+                    ui.label("Base:");
+                    ui.add(egui::DragValue::new(&mut self.srgb_base).range(16..=1_000_000));
+                    ui.label("Size:");
+                    ui.add(egui::DragValue::new(&mut self.srgb_size).range(1..=200_000));
+                    let end = self
+                        .srgb_base
+                        .saturating_add(self.srgb_size.saturating_sub(1));
+                    ui.label(
+                        RichText::new(format!("Range: {} – {end}", self.srgb_base))
+                            .monospace()
+                            .small()
+                            .color(muted()),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("SID Index -> Label:");
+                    ui.add(egui::DragValue::new(&mut self.sid_index).range(0..=200_000));
+                    match srgb_index_to_label(self.srgb_base, self.srgb_size, self.sid_index) {
+                        Ok(lbl) => {
+                            ui.label(
+                                RichText::new(format!("MPLS Label = {lbl}"))
+                                    .font(FontId::monospace(13.0))
+                                    .strong()
+                                    .color(ok()),
+                            );
+                            if ui.compact("Copy").clicked() {
+                                *copy_text = Some(lbl.to_string());
+                            }
+                        }
+                        Err(e) => {
+                            ui.label(RichText::new(e).small().color(danger()));
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Label -> SID Index:");
+                    ui.add(egui::DragValue::new(&mut self.mpls_label).range(16..=1_048_575));
+                    match srgb_label_to_index(self.srgb_base, self.srgb_size, self.mpls_label) {
+                        Ok(idx) => {
+                            ui.label(
+                                RichText::new(format!("SID Index = {idx}"))
+                                    .font(FontId::monospace(13.0))
+                                    .strong()
+                                    .color(accent()),
+                            );
+                            if ui.compact("Copy").clicked() {
+                                *copy_text = Some(idx.to_string());
+                            }
+                        }
+                        Err(e) => {
+                            ui.label(RichText::new(e).small().color(danger()));
+                        }
+                    }
+                });
+            }
+            ToolTab::CodeDecoder => {
+                ui.label(RichText::new("Juniper L2circuit / L2VPN Flag").strong());
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.l2_flag)
+                            .hint_text("MM, OL, NP, EM, CM…")
+                            .desired_width(110.0),
+                    );
+                    ui.label(
+                        RichText::new(decode_juniper_l2circuit_flag(&self.l2_flag)).color(text_c()),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.label(RichText::new("BGP NOTIFICATION Code / Subcode").strong());
+                ui.horizontal(|ui| {
+                    ui.label("Code:");
+                    ui.add(egui::DragValue::new(&mut self.bgp_code).range(1..=6));
+                    ui.label("Subcode:");
+                    ui.add(egui::DragValue::new(&mut self.bgp_subcode).range(0..=15));
+                    let (c_desc, s_desc) = decode_bgp_notification(self.bgp_code, self.bgp_subcode);
+                    ui.label(RichText::new(format!("{c_desc} — {s_desc}")).color(text_c()));
+                });
+                ui.add_space(6.0);
+                ui.label(RichText::new("4-Byte ASN (asplain <-> asdot)").strong());
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.asn_input)
+                            .hint_text("131072 or 2.0")
+                            .desired_width(140.0),
+                    );
+                    let raw = self.asn_input.trim();
+                    if raw.contains('.') {
+                        match asn_dot_to_plain(raw) {
+                            Ok(p) => {
+                                ui.label(
+                                    RichText::new(format!("asplain = {p}"))
+                                        .monospace()
+                                        .color(ok()),
+                                );
+                                if ui.compact("Copy").clicked() {
+                                    *copy_text = Some(p.to_string());
+                                }
+                            }
+                            Err(e) => {
+                                ui.label(RichText::new(e).small().color(danger()));
+                            }
+                        }
+                    } else if let Ok(p) = raw.parse::<u32>() {
+                        let d = asn_plain_to_dot(p);
+                        ui.label(
+                            RichText::new(format!("asdot = {d}"))
+                                .monospace()
+                                .color(accent()),
+                        );
+                        if ui.compact("Copy").clicked() {
+                            *copy_text = Some(d);
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("Enter u32 asplain or hi.lo asdot")
+                                .small()
+                                .color(muted()),
+                        );
+                    }
+                });
+            }
+            ToolTab::MtuCalc => {
+                ui.label(RichText::new("MPLS / L2VPN / Tunnel MTU Overhead Calculator").strong());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Payload IP/L3 MTU:");
+                    ui.add(egui::DragValue::new(&mut self.mtu_payload).range(576..=9216));
+                    ui.label("VLAN / QinQ tags (×4B):");
+                    ui.add(egui::DragValue::new(&mut self.mtu_vlans).range(0..=4));
+                    ui.label("MPLS labels (×4B):");
+                    ui.add(egui::DragValue::new(&mut self.mtu_mpls).range(0..=16));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.mtu_cw, "Control Word (+4B)");
+                    ui.checkbox(&mut self.mtu_gre, "GRE (+24B)");
+                    ui.checkbox(&mut self.mtu_vxlan, "VXLAN (+50B)");
+                    ui.checkbox(&mut self.mtu_ipsec, "IPsec ESP (+56B)");
+                });
+                ui.add_space(6.0);
+                let (oh, wire) = calc_mtu_overhead(
+                    self.mtu_payload,
+                    self.mtu_vlans,
+                    self.mtu_mpls,
+                    self.mtu_cw,
+                    self.mtu_gre,
+                    self.mtu_vxlan,
+                    self.mtu_ipsec,
+                );
+                let mpls_mtu =
+                    self.mtu_payload + self.mtu_mpls * 4 + if self.mtu_cw { 4 } else { 0 };
+                ui.label(
+                    RichText::new(format!(
+                        "Total overhead (incl. 14B Eth): {oh} bytes  ·  Required L2 Wire MTU: {wire} bytes  ·  Min MPLS MTU: {mpls_mtu} bytes"
+                    ))
+                    .font(FontId::monospace(12.5))
+                    .strong()
+                    .color(ok()),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,5 +809,19 @@ mod tests {
         assert!(parse_ports("").is_err());
         assert!(parse_ports("0").is_err());
         assert!(parse_ports("abc").is_err());
+    }
+
+    #[test]
+    fn sp_calculators_compute_srgb_codes_asn_and_mtu() {
+        assert_eq!(srgb_index_to_label(16000, 8000, 100).unwrap(), 16100);
+        assert_eq!(srgb_label_to_index(16000, 8000, 16100).unwrap(), 100);
+        assert!(srgb_index_to_label(16000, 8000, 8000).is_err());
+        assert!(decode_juniper_l2circuit_flag("MM").contains("MTU mismatch"));
+        assert_eq!(decode_bgp_notification(6, 1).0, "Cease");
+        assert_eq!(asn_plain_to_dot(131072), "2.0");
+        assert_eq!(asn_dot_to_plain("2.100").unwrap(), 131172);
+        let (oh, wire) = calc_mtu_overhead(1500, 2, 3, true, false, false, false);
+        assert_eq!(oh, 14 + 8 + 12 + 4);
+        assert_eq!(wire, 1538);
     }
 }

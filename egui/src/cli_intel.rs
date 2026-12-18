@@ -38,25 +38,27 @@ struct CompiledCliPatterns {
     iface: Regex,
     ipv4: Regex,
     asn: Regex,
+    rd_rt: Regex,
+    isis_net: Regex,
 }
 
 fn cli_patterns() -> &'static CompiledCliPatterns {
     static PATTERNS: OnceLock<CompiledCliPatterns> = OnceLock::new();
     PATTERNS.get_or_init(|| CompiledCliPatterns {
         danger: Regex::new(
-            r"(?i)\b(?:admin[-_ ]?down|err-disabled|bgp_io_error|commit failed|syntax error|unreachable|timed out|connection refused|permission denied|authentication failed|ospf_nbr_down|bfd_session_down|link-3-updown|crc|drops|flapping|down|idle|failed|fatal)\b",
+            r"(?i)\b(?:admin[-_ ]?down|err-disabled|bgp_io_error|bgp_session_state|commit failed|syntax error|unreachable|timed out|connection refused|permission denied|authentication failed|ospf_nbr_down|bfd_session_down|bfd_down|ldp_nbr_down|link-3-updown|vc-dn|mtu mismatch|unusable|no label|crc|fcs|drops|flapping|down|idle|failed|fatal)\b|\b(?:NP|MM|OR|OL|LD|RD|EM)\b",
         )
         .expect("danger regex"),
         warn: Regex::new(
-            r"(?i)\b(?:openconfirm|opensent|exstart|exchange|2-?way|adjchange|degraded|retrying|warning|connect|active|init)\b",
+            r"(?i)\b(?:openconfirm|opensent|exstart|exchange|2-?way|loading|adjchange|degraded|retrying|warning|connect|active|init|dampened|suppressed|pop|swap)\b",
         )
         .expect("warn regex"),
         ok: Regex::new(
-            r"(?i)\b(?:established|commit complete|operational|reachable|connected|succeeded|healthy|online|full|up)\b",
+            r"(?i)\b(?:established|commit complete|operational|reachable|connected|succeeded|healthy|online|forwarding|implicit-null|full|up)\b",
         )
         .expect("ok regex"),
         iface: Regex::new(
-            r"\b(?:TenGigabitEthernet|FortyGigE|HundredGigE|GigabitEthernet|FastEthernet|XGigabitEthernet|Bundle-Ether|Eth-Trunk|LoopBack|Vlanif|sfp-sfpplus|ether|vlan|bond|xe-|et-|ge-|fe-|ae|em|fxp|irb|lo|Gi|Te|Hu|Fo|Eth|ens|enp|eno|eth|tun|wg)\d+(?:[/:.-]\d+)*\b",
+            r"\b(?:TenGigabitEthernet|FortyGigE|HundredGigE|FourHundredGigE|TwentyFiveGigE|GigabitEthernet|FastEthernet|XGigabitEthernet|Bundle-Ether|Eth-Trunk|LoopBack|Loopback|Vlanif|Port-Channel|Ethernet|100GE|40GE|25GE|10GE|XGE|GE|sfp-sfpplus|ether|vlan|bond|xe-|et-|ge-|fe-|ae|em|fxp|irb|lo|ce|xe|ge|po|Hu|FH|Fo|Te|Tw|BE|Gi|Fa|Eth|Po|ens|enp|eno|eth|tun|wg)\d+(?:[/:.-]\d+)*\b",
         )
         .expect("iface regex"),
         ipv4: Regex::new(
@@ -64,6 +66,9 @@ fn cli_patterns() -> &'static CompiledCliPatterns {
         )
         .expect("ipv4 regex"),
         asn: Regex::new(r"\bAS\d{1,10}\b").expect("asn regex"),
+        rd_rt: Regex::new(r"\b\d{1,10}:\d{1,10}\b").expect("rd_rt regex"),
+        isis_net: Regex::new(r"\b49\.[0-9a-fA-F]{4}(?:\.[0-9a-fA-F]{4}){3}\.00\b")
+            .expect("isis_net regex"),
     })
 }
 
@@ -90,6 +95,8 @@ pub fn smart_cli_highlights(text: &str, theme: &Theme) -> Vec<(usize, usize, Col
     // Order from lowest to highest precedence because terminal_render iterates `.rev()`.
     for (re, tone) in [
         (&p.asn, SemanticTone::Accent),
+        (&p.rd_rt, SemanticTone::Info),
+        (&p.isis_net, SemanticTone::Info),
         (&p.ipv4, SemanticTone::Info),
         (&p.iface, SemanticTone::Accent),
         (&p.ok, SemanticTone::Ok),
@@ -110,11 +117,20 @@ pub fn smart_cli_highlights(text: &str, theme: &Theme) -> Vec<(usize, usize, Col
 pub fn default_alert_triggers() -> Vec<String> {
     vec![
         "BGP_IO_ERROR".into(),
+        "BGP_SESSION_STATE".into(),
         "COMMIT FAILED".into(),
         "ADJCHANGE".into(),
         "LINK-3-UPDOWN".into(),
         "OSPF_NBR_DOWN".into(),
+        "OSPF_ADJ".into(),
+        "ISIS_ADJ".into(),
         "BFD_SESSION_DOWN".into(),
+        "BFD_DOWN".into(),
+        "LDP_NBR_DOWN".into(),
+        "L2VPN".into(),
+        "OPTICS".into(),
+        "CRC".into(),
+        "FLAP".into(),
         "REMOTE HOST IDENTIFICATION HAS CHANGED".into(),
     ]
 }
@@ -460,5 +476,16 @@ mod tests {
         assert_eq!(hints[2].kind, HintKind::Url);
         assert_eq!(hints[3].kind, HintKind::Path);
         assert_eq!(hints[3].text, "/var/log/messages");
+    }
+
+    #[test]
+    fn highlights_ocnos_huawei_xr_interfaces_and_sp_states() {
+        let theme = Theme::opencode();
+        let line = "ce0/1 100GE1/0/1 FH0/0/0/0 BE10 65001:100 49.0001.0102.5500.0001.00 VC-Dn ExStart Forwarding";
+        let spans = smart_cli_highlights(line, &theme);
+        assert!(spans.iter().any(|(_, _, c)| *c == theme.danger));
+        assert!(spans.iter().any(|(_, _, c)| *c == theme.warn));
+        assert!(spans.iter().any(|(_, _, c)| *c == theme.ok));
+        assert!(spans.iter().filter(|(_, _, c)| *c == theme.accent).count() >= 4);
     }
 }
