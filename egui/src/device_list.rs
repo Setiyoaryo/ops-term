@@ -92,7 +92,12 @@ pub fn row(
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), egui::Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if selected || response.hovered() {
+    // Use pointer geometry rather than `response.hovered()`: once the inline
+    // Edit/favorite buttons appear, they sit on top of the row and steal
+    // widget hover, which makes the row flip between the SSH badge and Edit
+    // every frame under a stationary pointer.
+    let row_hovered = ui.rect_contains_pointer(rect);
+    if selected || row_hovered {
         ui.painter()
             .rect_filled(rect, 4.0, if selected { card() } else { surface_hover() });
     }
@@ -107,7 +112,7 @@ pub fn row(
             .circle_filled(Pos2::new(rect.left() + 5.0, rect.top() + 11.5), 2.5, ok());
     }
 
-    let right_reserve = if selected || response.hovered() {
+    let right_reserve = if selected || row_hovered {
         56.0
     } else if device.is_favorite {
         48.0
@@ -154,7 +159,7 @@ pub fn row(
     );
 
     // Compact protocol pill on the right when not hovering, or favorite star + Edit on hover.
-    if !(selected || response.hovered()) {
+    if !(selected || row_hovered) {
         let proto_text = match device.protocol.as_str() {
             "ssh" => "SSH",
             "telnet" => "TEL",
@@ -464,4 +469,78 @@ fn folder_count(
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device() -> SavedSession {
+        SavedSession {
+            id: "blip".into(),
+            folder_id: None,
+            name: "BLIP-TIKET".into(),
+            host: "43.252.159.8".into(),
+            port: 22,
+            protocol: "ssh".into(),
+            username: Some("blip".into()),
+            ssh_alias: None,
+            identity_file: None,
+            proxy_jump: None,
+            tags: vec![],
+            description: None,
+            notes: None,
+            settings_override: None,
+            credential_ref: None,
+            is_favorite: false,
+            sort_order: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    fn frame(
+        ctx: &egui::Context,
+        devices: &[SavedSession],
+        events: Vec<egui::Event>,
+    ) -> Option<Action> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 200.0))),
+            events,
+            ..Default::default()
+        };
+        let mut action = None;
+        let _ = ctx.run_ui(input, |ui| {
+            action = show(ui, devices, &[0], None, &[]);
+        });
+        action
+    }
+
+    #[test]
+    fn edit_button_stays_clickable_while_hovered() {
+        let ctx = egui::Context::default();
+        let devices = [device()];
+        let pos = Pos2::new(300.0, metrics().device_row_h / 2.0);
+        // Settle the pointer over the right-hand action area.
+        frame(&ctx, &devices, vec![egui::Event::PointerMoved(pos)]);
+        for _ in 0..4 {
+            assert!(frame(&ctx, &devices, vec![]).is_none());
+        }
+        let mut clicked = None;
+        for pressed in [true, false] {
+            let events = vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }];
+            if let Some(action) = frame(&ctx, &devices, events) {
+                clicked = Some(action);
+            }
+        }
+        assert!(
+            matches!(clicked, Some(Action::Edit(0))),
+            "expected Edit on the hovered row action area"
+        );
+    }
 }
